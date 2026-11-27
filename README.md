@@ -1,7 +1,6 @@
-Here is a complete, copy-ready README.md tailored to your exact script (v2.1.0),
-your GitHub repo, the PowerShell Gallery package, and your
-PowerShell-Desktop-Shortcut-Creator tool—packed with hidden-shortcut commands,
-tips & tricks, and troubleshooting steps.
+Here is the updated README.md with a Release Notes section in the standard
+What's New in v#.#.# format (plus a quick path fix in Troubleshooting #5 for
+PowerShell 7.x's Documents\PowerShell\Scripts folder):
 
 # Security Audit & System Repair Studio
 
@@ -27,6 +26,7 @@ A clean, modern Windows health check and PC repair tool with a **Windows Fluent 
 - [The 12 Repair Modules](#the-12-repair-modules)
 - [Tips & Tricks](#tips--tricks)
 - [Troubleshooting](#troubleshooting)
+- [Release Notes](#release-notes)
 - [License](#license)
 
 ---
@@ -214,7 +214,7 @@ $HostExe = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
 - **Pinning to the Start Menu or Taskbar:**
   1. Create your `.lnk` shortcut using `PowerShell-Desktop-Shortcut-Creator` or the commands above.
   2. Copy that `.lnk` file into `%APPDATA%\Microsoft\Windows\Start Menu\Programs\` to make it searchable from the Start Menu and pinnable to Start or Taskbar.
-- **Quick Launch via `Win + R`:** If installed from the PowerShell Gallery and your Scripts folder is in `PATH`, press `Win + R` and run:
+- **Quick Launch via `Win + R`:** If installed from the PowerShell Gallery, press `Win + R` and run:
   ```text
   powershell -WindowStyle Hidden -STA -ExecutionPolicy Bypass -File "%USERPROFILE%\Documents\WindowsPowerShell\Scripts\Invoke-Win11SecurityAuditAndRepair.ps1" -HiddenHost
   ```
@@ -283,6 +283,24 @@ Your PowerShell Scripts folder is not yet in your `PATH` environment variable.
 
 ### 9. Package Manager Caches Report `Skipped`
 - **Why:** `choco`, `npm`, and `pip` are only purged if their CLI tools are accessible on `PATH`, and `winget` / `UniGetUI` are only cleaned if their local cache directories exist.
+
+---
+
+## Release Notes
+
+### What's New in v2.1.0
+- **Dynamic OS Detection:** Removed all hardcoded Windows 11 labels across the window title, navigation brand header, footer, and audit summaries. Now detects and displays your exact Windows edition, release version (`DisplayVersion` / `ReleaseId`), full `Build.UBR`, architecture, and uptime at runtime.
+- **Hidden Console Launch & Elevation:** Added `-WindowStyle Hidden` across both UAC elevation and STA relaunch, paired with Win32 `ShowWindow(SW_HIDE)` for owned consoles so the elevated host starts hidden without leaving a console window behind the UI.
+
+### What's New in v2.0.0
+- **Windows Fluent Dark UI:** Rebuilt into an interactive, zero-dependency WPF studio featuring four views (`Overview & Audit`, `Event Logs (24h)`, `System Repairs (12)`, and `Execution Console`), DWM dark title bar styling, vector iconography, and a 0–100 System Posture Score.
+- **Scan-Only Startup:** Auto-elevates and runs only non-destructive Phase 1 audits on launch—zero system changes are applied until you choose to run repairs.
+- **All-at-Once or Individual Repairs:** Run all 12 maintenance modules sequentially via **Run All 12 Repairs**, or run any single module manually with real-time status pills, async background runspaces (no UI freezing), and confirmation modals for destructive actions.
+- **Official `Windows.old` Cleanup:** Replaced direct `rd /s /q` deletion with Windows' official Disk Cleanup (`cleanmgr.exe /sagerun:777`) via the `Previous Installations` VolumeCaches handler (`SetupCln.dll`), cleaning up temporary `StateFlags0777` registry entries before and after execution.
+- **PowerShell 5.1 & 7.x Compatibility:** Preserves your active `powershell.exe` or `pwsh.exe` host and enforces STA mode automatically on elevation.
+
+### What's New in v1.0.0
+- **Initial Release:** Self-elevating Phase 1 security and system health audit (BitLocker, Controlled Folder Access, physical drive SMART health, unquoted service paths, and 24-hour critical events) paired with a 12-step system repair and cache-reset routine.
 
 ---
 
