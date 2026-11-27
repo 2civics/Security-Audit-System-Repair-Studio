@@ -12,6 +12,7 @@ A clean, modern Windows health check and PC repair tool with a **Windows Fluent 
 - **Recommended Shortcut Tool:** [2civics/PowerShell-Desktop-Shortcut-Creator](https://github.com/2civics/PowerShell-Desktop-Shortcut-Creator)
 
 ---
+<img width="1266" height="813" alt="Screenshot 2026-11-27 154734" src="https://github.com/user-attachments/assets/2e944815-59d4-44bb-84a1-b248e8f6cdcd" />
 
 ## Table of Contents
 
