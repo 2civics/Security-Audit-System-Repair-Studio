@@ -1,7 +1,3 @@
-Here is the updated README.md with a Release Notes section in the standard
-What's New in v#.#.# format (plus a quick path fix in Troubleshooting #5 for
-PowerShell 7.x's Documents\PowerShell\Scripts folder):
-
 # Security Audit & System Repair Studio
 
 [![PowerShell 5.1 & 7.x](https://img.shields.io/badge/PowerShell-5.1%20%7C%207.x-5391FE?style=flat-square&logo=powershell&logoColor=white)](https://github.com/2civics/Security-Audit-System-Repair-Studio)
