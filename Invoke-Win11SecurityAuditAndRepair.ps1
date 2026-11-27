@@ -1,6 +1,6 @@
 <#PSScriptInfo
 
-.VERSION 2.1.0
+.VERSION 2.2.0
 
 .GUID 3eeebd41-5696-41bf-8337-2f9956ec15ea
 
@@ -10,13 +10,18 @@
 
 .COPYRIGHT (c) 2026 waresoft. All rights reserved.
 
-.TAGS powershell windows security-audit system-repair windows-update bitlocker controlled-folder-access unquoted-service-paths smart-health fluent-ui self-elevating
+.TAGS powershell windows security-audit system-repair windows-update bitlocker controlled-folder-access unquoted-service-paths smart-health fluent-ui dark-mode light-mode self-elevating
 
 .LICENSEURI https://opensource.org/licenses/MIT
 
 .PROJECTURI https://github.com/2civics/Security-Audit-System-Repair-Studio
 
 .RELEASENOTES
+v2.2.0
+- Added adaptive Auto / Dark / Light theme engine using an INotifyPropertyChanged ThemeManager with live Windows theme sync and native DWM title bar attributes.
+- Added Auto | Dark | Light segmented pill switcher in the top header bar.
+- Pure 7-bit ASCII script encoding for seamless PowerShell 5.1 and 7.x parsing regardless of UTF-8 BOM.
+
 v2.1.0
 - Removed all hardcoded Windows 11 strings; OS name, edition, release version, build.UBR, and architecture are dynamically detected at runtime.
 - Hidden console startup for both standalone launches and the UAC-elevated host process (-WindowStyle Hidden + Win32 ShowWindow SW_HIDE for owned consoles).
@@ -32,7 +37,7 @@ v2.0.0
 
 # =======================================================================
 
-# SCRIPT:  Invoke-WinSecurityAuditAndRepair.ps1
+# SCRIPT:  Invoke-Win11SecurityAuditAndRepair.ps1
 
 # TITLE:   Windows Security Audit & System Repair Studio
 
@@ -40,68 +45,310 @@ v2.0.0
 
 <#
 .DESCRIPTION
-    A clean, modern Windows health check and PC repair tool. On launch, it safely scans your security settings, drive health, and recent system errors without changing anything. From there, you can fix everything at once or pick individual cleanups, like resetting Windows Update, clearing clutter, or safely removing old upgrade files.
+    An automated, self-elevating Windows Security Audit & System Repair utility
+    with a Windows Fluent UI supporting Auto/Dark/Light theme synchronization.
+    On startup, it runs only non-destructive security, SMART, LPE, Defender,
+    and event log audits, then lets you execute all 12 repair routines at once
+    or individually.
 #>
 
 param(
+    [ValidateSet('Auto', 'Dark', 'Light')]
+    [string]$Theme = 'Auto',
+
     [switch]$HiddenHost
 )
 
+$ErrorActionPreference = "Continue"
+
 # =======================================================================
-# 1. WIN32 CONSOLE HIDE & DWM DARK TITLE BAR HELPERS (PS 5.1 & PS 7.x)
+# 1. LOAD WPF ASSEMBLIES
 # =======================================================================
-try {
-    Add-Type -TypeDefinition @"
+Add-Type -AssemblyName PresentationFramework
+Add-Type -AssemblyName PresentationCore
+Add-Type -AssemblyName WindowsBase
+Add-Type -AssemblyName System.Xaml
+
+# =======================================================================
+# 2. NATIVE WIN32 CONSOLE HIDE, DWM ATTRIBUTES & THEME MANAGER (PS 5.1 & 7.x)
+# =======================================================================
+if (-not ([System.Management.Automation.PSTypeName]'SecurityAuditStudio.ThemeManager').Type) {
+    $wpfRefs = @(
+        [System.Windows.Window].Assembly.Location,
+        [System.Windows.Media.SolidColorBrush].Assembly.Location,
+        [System.Windows.DependencyObject].Assembly.Location,
+        [System.ComponentModel.INotifyPropertyChanged].Assembly.Location,
+        [System.ComponentModel.TypeConverter].Assembly.Location
+    ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique
+
+    Add-Type -ReferencedAssemblies $wpfRefs -TypeDefinition @"
 using System;
+using System.ComponentModel;
 using System.Runtime.InteropServices;
+using System.Windows.Media;
 
-public static class FluentWinHelper {
-    [DllImport("dwmapi.dll", PreserveSig = true)]
-    public static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+namespace SecurityAuditStudio {
+    public static class NativeMethods {
+        [DllImport("dwmapi.dll", PreserveSig = true)]
+        public static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
 
-    [DllImport("kernel32.dll")]
-    public static extern IntPtr GetConsoleWindow();
+        [DllImport("kernel32.dll")]
+        public static extern IntPtr GetConsoleWindow();
 
-    [DllImport("kernel32.dll")]
-    public static extern uint GetConsoleProcessList(uint[] processList, uint processCount);
+        [DllImport("kernel32.dll")]
+        public static extern uint GetConsoleProcessList(uint[] processList, uint processCount);
 
-    [DllImport("user32.dll")]
-    public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+        [DllImport("user32.dll")]
+        public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
 
-    public static void HideConsoleIfOwned(bool forceIfNotTerminal) {
-        try {
-            bool inWindowsTerminal = !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("WT_SESSION"));
-            if (inWindowsTerminal && !forceIfNotTerminal) {
-                return;
-            }
-            uint[] pids = new uint[4];
-            uint count = GetConsoleProcessList(pids, 4);
-            if (count <= 1 || (forceIfNotTerminal && !inWindowsTerminal)) {
-                IntPtr hConsole = GetConsoleWindow();
-                if (hConsole != IntPtr.Zero) {
-                    ShowWindow(hConsole, 0); // SW_HIDE
+        public static void HideConsoleIfOwned(bool forceIfNotTerminal) {
+            try {
+                bool inWindowsTerminal = !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("WT_SESSION"));
+                if (inWindowsTerminal && !forceIfNotTerminal) {
+                    return;
                 }
+                uint[] pids = new uint[4];
+                uint count = GetConsoleProcessList(pids, 4);
+                if (count <= 1 || (forceIfNotTerminal && !inWindowsTerminal)) {
+                    IntPtr hConsole = GetConsoleWindow();
+                    if (hConsole != IntPtr.Zero) {
+                        ShowWindow(hConsole, 0);
+                    }
+                }
+            } catch { }
+        }
+
+        public static void ApplyWindowChromeAttributes(IntPtr hwnd, bool darkMode) {
+            if (hwnd == IntPtr.Zero) return;
+            int useDark = darkMode ? 1 : 0;
+            if (DwmSetWindowAttribute(hwnd, 20, ref useDark, sizeof(int)) != 0) {
+                DwmSetWindowAttribute(hwnd, 19, ref useDark, sizeof(int));
             }
-        } catch { }
+            int cornerPref = 2;
+            DwmSetWindowAttribute(hwnd, 33, ref cornerPref, sizeof(int));
+        }
     }
 
-    public static void ApplyDarkTitleBar(IntPtr hwnd) {
-        if (hwnd == IntPtr.Zero) return;
-        int useDark = 1;
-        DwmSetWindowAttribute(hwnd, 20, ref useDark, Marshal.SizeOf(typeof(int)));
-        int captionColor = 0x0017110B; // COLORREF BGR for #0B1117
-        DwmSetWindowAttribute(hwnd, 35, ref captionColor, Marshal.SizeOf(typeof(int)));
-        int borderColor = 0x00443024;  // COLORREF BGR for #243044
-        DwmSetWindowAttribute(hwnd, 34, ref borderColor, Marshal.SizeOf(typeof(int)));
+    public class ThemeManager : INotifyPropertyChanged {
+        public event PropertyChangedEventHandler PropertyChanged;
+
+        public SolidColorBrush BgBaseBrush { get; private set; }
+        public SolidColorBrush BgHeaderBrush { get; private set; }
+        public SolidColorBrush BgRailBrush { get; private set; }
+        public SolidColorBrush SurfaceBrush { get; private set; }
+        public SolidColorBrush CardBrush { get; private set; }
+        public SolidColorBrush CardInnerBrush { get; private set; }
+        public SolidColorBrush CardHoverBrush { get; private set; }
+        public SolidColorBrush NavActiveBrush { get; private set; }
+        public SolidColorBrush BtnSecBrush { get; private set; }
+        public SolidColorBrush BtnSecHoverBrush { get; private set; }
+        public SolidColorBrush BtnSecPressBrush { get; private set; }
+        public SolidColorBrush ConsoleBrush { get; private set; }
+        public SolidColorBrush TrackBrush { get; private set; }
+        public SolidColorBrush BorderBrush { get; private set; }
+        public SolidColorBrush BorderRailBrush { get; private set; }
+        public SolidColorBrush BorderBtnSecBrush { get; private set; }
+        public SolidColorBrush BorderBtnSecHoverBrush { get; private set; }
+        public SolidColorBrush TextPrimaryBrush { get; private set; }
+        public SolidColorBrush TextBrush { get; private set; }
+        public SolidColorBrush TextSecondaryBrush { get; private set; }
+        public SolidColorBrush MutedBrush { get; private set; }
+        public SolidColorBrush DimBrush { get; private set; }
+        public SolidColorBrush AccentBrush { get; private set; }
+        public SolidColorBrush AccentBtnBrush { get; private set; }
+        public SolidColorBrush AccentBtnHoverBrush { get; private set; }
+        public SolidColorBrush AccentBtnPressBrush { get; private set; }
+        public SolidColorBrush AccentBtnBorderBrush { get; private set; }
+        public SolidColorBrush AccentTextBrush { get; private set; }
+        public SolidColorBrush ToneOkBrush { get; private set; }
+        public SolidColorBrush ToneWarnBrush { get; private set; }
+        public SolidColorBrush ToneFailBrush { get; private set; }
+        public SolidColorBrush PillOkBgBrush { get; private set; }
+        public SolidColorBrush PillOkBorderBrush { get; private set; }
+        public SolidColorBrush PillOkFgBrush { get; private set; }
+        public SolidColorBrush PillWarnBgBrush { get; private set; }
+        public SolidColorBrush PillWarnBorderBrush { get; private set; }
+        public SolidColorBrush PillWarnFgBrush { get; private set; }
+        public SolidColorBrush PillFailBgBrush { get; private set; }
+        public SolidColorBrush PillFailBorderBrush { get; private set; }
+        public SolidColorBrush PillFailFgBrush { get; private set; }
+        public SolidColorBrush PillInfoBgBrush { get; private set; }
+        public SolidColorBrush PillInfoBorderBrush { get; private set; }
+        public SolidColorBrush PillInfoFgBrush { get; private set; }
+        public SolidColorBrush PillNeutralBgBrush { get; private set; }
+        public SolidColorBrush PillNeutralBorderBrush { get; private set; }
+        public SolidColorBrush PillNeutralFgBrush { get; private set; }
+        public SolidColorBrush BtnCautionBgBrush { get; private set; }
+        public SolidColorBrush BtnCautionHoverBrush { get; private set; }
+        public SolidColorBrush BtnCautionPressBrush { get; private set; }
+        public SolidColorBrush BtnCautionBorderBrush { get; private set; }
+        public SolidColorBrush BtnCautionHoverBdBrush { get; private set; }
+        public SolidColorBrush BtnCautionFgBrush { get; private set; }
+        public SolidColorBrush GridRowBgBrush { get; private set; }
+        public SolidColorBrush GridAltBgBrush { get; private set; }
+        public SolidColorBrush GridSelBgBrush { get; private set; }
+        public SolidColorBrush GridLineBrush { get; private set; }
+        public SolidColorBrush ScrollThumbBrush { get; private set; }
+        public SolidColorBrush ModalBackdropBrush { get; private set; }
+
+        public ThemeManager() {
+            Configure(true);
+        }
+
+        private static SolidColorBrush MakeBrush(string hex) {
+            string h = hex.TrimStart('#');
+            byte a = 255;
+            int offset = 0;
+            if (h.Length == 8) {
+                a = Convert.ToByte(h.Substring(0, 2), 16);
+                offset = 2;
+            }
+            byte r = Convert.ToByte(h.Substring(offset, 2), 16);
+            byte g = Convert.ToByte(h.Substring(offset + 2, 2), 16);
+            byte b = Convert.ToByte(h.Substring(offset + 4, 2), 16);
+            SolidColorBrush brush = new SolidColorBrush(Color.FromArgb(a, r, g, b));
+            brush.Freeze();
+            return brush;
+        }
+
+        private void OnPropertyChanged(string name) {
+            PropertyChangedEventHandler handler = PropertyChanged;
+            if (handler != null) {
+                handler(this, new PropertyChangedEventArgs(name));
+            }
+        }
+
+        public void Configure(bool darkMode) {
+            if (darkMode) {
+                BgBaseBrush            = MakeBrush("#0B0F17");
+                BgHeaderBrush          = MakeBrush("#0E141F");
+                BgRailBrush            = MakeBrush("#101622");
+                SurfaceBrush           = MakeBrush("#131A26");
+                CardBrush              = MakeBrush("#171F2E");
+                CardInnerBrush         = MakeBrush("#121824");
+                CardHoverBrush         = MakeBrush("#1A2233");
+                NavActiveBrush         = MakeBrush("#1D283A");
+                BtnSecBrush            = MakeBrush("#1C2536");
+                BtnSecHoverBrush       = MakeBrush("#253147");
+                BtnSecPressBrush       = MakeBrush("#161E2C");
+                ConsoleBrush           = MakeBrush("#0D121B");
+                TrackBrush             = MakeBrush("#1E293B");
+                BorderBrush            = MakeBrush("#243044");
+                BorderRailBrush        = MakeBrush("#1E293B");
+                BorderBtnSecBrush      = MakeBrush("#2C3B52");
+                BorderBtnSecHoverBrush = MakeBrush("#3C506E");
+                TextPrimaryBrush       = MakeBrush("#FFFFFF");
+                TextBrush              = MakeBrush("#F1F5F9");
+                TextSecondaryBrush     = MakeBrush("#CBD5E1");
+                MutedBrush             = MakeBrush("#94A3B8");
+                DimBrush               = MakeBrush("#64748B");
+                AccentBrush            = MakeBrush("#38BDF8");
+                AccentBtnBrush         = MakeBrush("#0078D4");
+                AccentBtnHoverBrush    = MakeBrush("#1486DE");
+                AccentBtnPressBrush    = MakeBrush("#0066B5");
+                AccentBtnBorderBrush   = MakeBrush("#1A8AE0");
+                AccentTextBrush        = MakeBrush("#FFFFFF");
+                ToneOkBrush            = MakeBrush("#34D399");
+                ToneWarnBrush          = MakeBrush("#FBBF24");
+                ToneFailBrush          = MakeBrush("#F87171");
+                PillOkBgBrush          = MakeBrush("#0D2E26");
+                PillOkBorderBrush      = MakeBrush("#154D3E");
+                PillOkFgBrush          = MakeBrush("#34D399");
+                PillWarnBgBrush        = MakeBrush("#33250B");
+                PillWarnBorderBrush    = MakeBrush("#573E10");
+                PillWarnFgBrush        = MakeBrush("#FBBF24");
+                PillFailBgBrush        = MakeBrush("#351419");
+                PillFailBorderBrush    = MakeBrush("#5E2028");
+                PillFailFgBrush        = MakeBrush("#F87171");
+                PillInfoBgBrush        = MakeBrush("#102A43");
+                PillInfoBorderBrush    = MakeBrush("#1E4976");
+                PillInfoFgBrush        = MakeBrush("#38BDF8");
+                PillNeutralBgBrush     = MakeBrush("#1A2233");
+                PillNeutralBorderBrush = MakeBrush("#2C3B52");
+                PillNeutralFgBrush     = MakeBrush("#94A3B8");
+                BtnCautionBgBrush      = MakeBrush("#33250B");
+                BtnCautionHoverBrush   = MakeBrush("#46330F");
+                BtnCautionPressBrush   = MakeBrush("#291E08");
+                BtnCautionBorderBrush  = MakeBrush("#573E10");
+                BtnCautionHoverBdBrush = MakeBrush("#7A5717");
+                BtnCautionFgBrush      = MakeBrush("#FBBF24");
+                GridRowBgBrush         = MakeBrush("#151D2B");
+                GridAltBgBrush         = MakeBrush("#182232");
+                GridSelBgBrush         = MakeBrush("#1D2D44");
+                GridLineBrush          = MakeBrush("#222E42");
+                ScrollThumbBrush       = MakeBrush("#2D3A4F");
+                ModalBackdropBrush     = MakeBrush("#B306090F");
+            } else {
+                BgBaseBrush            = MakeBrush("#F3F6FA");
+                BgHeaderBrush          = MakeBrush("#FFFFFF");
+                BgRailBrush            = MakeBrush("#EAEEF5");
+                SurfaceBrush           = MakeBrush("#FFFFFF");
+                CardBrush              = MakeBrush("#FFFFFF");
+                CardInnerBrush         = MakeBrush("#F8FAFC");
+                CardHoverBrush         = MakeBrush("#E2E8F0");
+                NavActiveBrush         = MakeBrush("#DCE9F9");
+                BtnSecBrush            = MakeBrush("#F1F5F9");
+                BtnSecHoverBrush       = MakeBrush("#E2E8F0");
+                BtnSecPressBrush       = MakeBrush("#CBD5E1");
+                ConsoleBrush           = MakeBrush("#F8FAFC");
+                TrackBrush             = MakeBrush("#E2E8F0");
+                BorderBrush            = MakeBrush("#DCE2EC");
+                BorderRailBrush        = MakeBrush("#D1DAE6");
+                BorderBtnSecBrush      = MakeBrush("#CBD5E1");
+                BorderBtnSecHoverBrush = MakeBrush("#94A3B8");
+                TextPrimaryBrush       = MakeBrush("#0F172A");
+                TextBrush              = MakeBrush("#1E293B");
+                TextSecondaryBrush     = MakeBrush("#334155");
+                MutedBrush             = MakeBrush("#475569");
+                DimBrush               = MakeBrush("#64748B");
+                AccentBrush            = MakeBrush("#0067C0");
+                AccentBtnBrush         = MakeBrush("#0067C0");
+                AccentBtnHoverBrush    = MakeBrush("#1076CC");
+                AccentBtnPressBrush    = MakeBrush("#00539C");
+                AccentBtnBorderBrush   = MakeBrush("#005AA8");
+                AccentTextBrush        = MakeBrush("#FFFFFF");
+                ToneOkBrush            = MakeBrush("#047857");
+                ToneWarnBrush          = MakeBrush("#B45309");
+                ToneFailBrush          = MakeBrush("#B91C1C");
+                PillOkBgBrush          = MakeBrush("#ECFDF5");
+                PillOkBorderBrush      = MakeBrush("#A7F3D0");
+                PillOkFgBrush          = MakeBrush("#047857");
+                PillWarnBgBrush        = MakeBrush("#FFFBEB");
+                PillWarnBorderBrush    = MakeBrush("#FDE68A");
+                PillWarnFgBrush        = MakeBrush("#B45309");
+                PillFailBgBrush        = MakeBrush("#FEF2F2");
+                PillFailBorderBrush    = MakeBrush("#FECACA");
+                PillFailFgBrush        = MakeBrush("#B91C1C");
+                PillInfoBgBrush        = MakeBrush("#EFF6FF");
+                PillInfoBorderBrush    = MakeBrush("#BFDBFE");
+                PillInfoFgBrush        = MakeBrush("#0369A1");
+                PillNeutralBgBrush     = MakeBrush("#F1F5F9");
+                PillNeutralBorderBrush = MakeBrush("#CBD5E1");
+                PillNeutralFgBrush     = MakeBrush("#475569");
+                BtnCautionBgBrush      = MakeBrush("#FEF3C7");
+                BtnCautionHoverBrush   = MakeBrush("#FDE68A");
+                BtnCautionPressBrush   = MakeBrush("#FCD34D");
+                BtnCautionBorderBrush  = MakeBrush("#F59E0B");
+                BtnCautionHoverBdBrush = MakeBrush("#D97706");
+                BtnCautionFgBrush      = MakeBrush("#92400E");
+                GridRowBgBrush         = MakeBrush("#FFFFFF");
+                GridAltBgBrush         = MakeBrush("#F8FAFC");
+                GridSelBgBrush         = MakeBrush("#DBEAFE");
+                GridLineBrush          = MakeBrush("#E2E8F0");
+                ScrollThumbBrush       = MakeBrush("#CBD5E1");
+                ModalBackdropBrush     = MakeBrush("#7A0F172A");
+            }
+            OnPropertyChanged(string.Empty);
+        }
     }
 }
-"@ -ErrorAction SilentlyContinue
-} catch { }
+"@
+}
 
-try { [FluentWinHelper]::HideConsoleIfOwned([bool]$HiddenHost) } catch { }
+try { [SecurityAuditStudio.NativeMethods]::HideConsoleIfOwned([bool]$HiddenHost) } catch { }
 
 # =======================================================================
-# 2. AUTO-ELEVATION & STA HOST PRESERVATION (HIDDEN ELEVATED CONSOLE)
+# 3. AUTO-ELEVATION & STA HOST PRESERVATION (HIDDEN ELEVATED CONSOLE)
 # =======================================================================
 $CurrentUser = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
 $IsAdmin     = $CurrentUser.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -121,7 +368,7 @@ if (-not $IsAdmin -or -not $IsSTA) {
             }
         }
 
-        $ArgList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-STA', '-File', "`"$PSCommandPath`"", '-HiddenHost')
+        $ArgList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-STA', '-File', "`"$PSCommandPath`"", '-Theme', $Theme, '-HiddenHost')
         if (-not $IsAdmin) {
             Start-Process -FilePath $HostExe -ArgumentList $ArgList -Verb RunAs -WindowStyle Hidden
         } else {
@@ -134,14 +381,24 @@ if (-not $IsAdmin -or -not $IsSTA) {
     }
 }
 
-$ErrorActionPreference = "Continue"
+function Get-WindowsIsDarkMode {
+    try {
+        $regPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'
+        $val = Get-ItemPropertyValue -Path $regPath -Name 'AppsUseLightTheme' -ErrorAction Stop
+        return ($val -eq 0)
+    } catch {
+        return $true
+    }
+}
 
-# =======================================================================
-# 3. LOAD WPF ASSEMBLIES
-# =======================================================================
-Add-Type -AssemblyName PresentationFramework
-Add-Type -AssemblyName PresentationCore
-Add-Type -AssemblyName WindowsBase
+function Resolve-UseDarkMode {
+    param([string]$Mode)
+    switch ($Mode) {
+        'Dark'  { return $true }
+        'Light' { return $false }
+        default { return (Get-WindowsIsDarkMode) }
+    }
+}
 
 # =======================================================================
 # 4. REPAIR CATALOG METADATA (12 MODULES)
@@ -847,50 +1104,39 @@ function Invoke-RepairAction {
 '@
 
 # =======================================================================
-# 7. FLUENT WPF XAML DEFINITION (DYNAMIC OS LABELS)
+# 7. FLUENT WPF XAML DEFINITION (BOUND TO INotifyPropertyChanged ThemeManager)
 # =======================================================================
-[xml]$FluentXaml = @'
+$themeAssemblyName = [SecurityAuditStudio.ThemeManager].Assembly.GetName().Name
+
+[xml]$FluentXaml = @"
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:sas="clr-namespace:SecurityAuditStudio;assembly=$themeAssemblyName"
         Title="Windows Security Audit &amp; System Repair Studio"
         Width="1280" Height="820" MinWidth="1040" MinHeight="680"
         WindowStartupLocation="CenterScreen"
-        Background="#0B0F17" Foreground="#F1F5F9"
         FontFamily="Segoe UI Variable, Segoe UI"
         UseLayoutRounding="True" SnapsToDevicePixels="True">
 
     <Window.Resources>
-        <SolidColorBrush x:Key="BgBase" Color="#0B0F17"/>
-        <SolidColorBrush x:Key="BgRail" Color="#101622"/>
-        <SolidColorBrush x:Key="BgCard" Color="#171F2E"/>
-        <SolidColorBrush x:Key="BgCardHover" Color="#1C2638"/>
-        <SolidColorBrush x:Key="BorderSubtle" Color="#243044"/>
-        <SolidColorBrush x:Key="TextPrimary" Color="#F1F5F9"/>
-        <SolidColorBrush x:Key="TextSecondary" Color="#94A3B8"/>
-        <SolidColorBrush x:Key="AccentBlue" Color="#0078D4"/>
-        <SolidColorBrush x:Key="AccentCyan" Color="#38BDF8"/>
+        <sas:ThemeManager x:Key="Theme"/>
 
         <Style x:Key="FluentPrimaryBtn" TargetType="Button">
-            <Setter Property="Background" Value="#0078D4"/>
-            <Setter Property="Foreground" Value="#FFFFFF"/>
+            <Setter Property="Background" Value="{Binding AccentBtnBrush, Source={StaticResource Theme}}"/>
+            <Setter Property="Foreground" Value="{Binding AccentTextBrush, Source={StaticResource Theme}}"/>
+            <Setter Property="BorderBrush" Value="{Binding AccentBtnBorderBrush, Source={StaticResource Theme}}"/>
             <Setter Property="FontWeight" Value="SemiBold"/>
             <Setter Property="FontSize" Value="13"/>
             <Setter Property="Padding" Value="16,9"/>
             <Setter Property="Cursor" Value="Hand"/>
-            <Setter Property="BorderThickness" Value="0"/>
+            <Setter Property="BorderThickness" Value="1"/>
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="Button">
-                        <Border x:Name="Bd" Background="{TemplateBinding Background}" CornerRadius="7" Padding="{TemplateBinding Padding}" BorderThickness="1" BorderBrush="#1A8AE0">
+                        <Border x:Name="Bd" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="7" Padding="{TemplateBinding Padding}">
                             <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
                         </Border>
                         <ControlTemplate.Triggers>
-                            <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="Bd" Property="Background" Value="#1486DE"/>
-                            </Trigger>
-                            <Trigger Property="IsPressed" Value="True">
-                                <Setter TargetName="Bd" Property="Background" Value="#0066B5"/>
-                            </Trigger>
                             <Trigger Property="IsEnabled" Value="False">
                                 <Setter TargetName="Bd" Property="Opacity" Value="0.45"/>
                             </Trigger>
@@ -898,11 +1144,21 @@ function Invoke-RepairAction {
                     </ControlTemplate>
                 </Setter.Value>
             </Setter>
+            <Style.Triggers>
+                <Trigger Property="IsMouseOver" Value="True">
+                    <Setter Property="Background" Value="{Binding AccentBtnHoverBrush, Source={StaticResource Theme}}"/>
+                </Trigger>
+                <Trigger Property="IsPressed" Value="True">
+                    <Setter Property="Background" Value="{Binding AccentBtnPressBrush, Source={StaticResource Theme}}"/>
+                </Trigger>
+            </Style.Triggers>
         </Style>
 
         <Style x:Key="FluentSecondaryBtn" TargetType="Button">
-            <Setter Property="Background" Value="#1C2536"/>
-            <Setter Property="Foreground" Value="#E2E8F0"/>
+            <Setter Property="Background" Value="{Binding BtnSecBrush, Source={StaticResource Theme}}"/>
+            <Setter Property="Foreground" Value="{Binding TextBrush, Source={StaticResource Theme}}"/>
+            <Setter Property="BorderBrush" Value="{Binding BorderBtnSecBrush, Source={StaticResource Theme}}"/>
+            <Setter Property="BorderThickness" Value="1"/>
             <Setter Property="FontWeight" Value="SemiBold"/>
             <Setter Property="FontSize" Value="12.5"/>
             <Setter Property="Padding" Value="14,8"/>
@@ -910,17 +1166,10 @@ function Invoke-RepairAction {
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="Button">
-                        <Border x:Name="Bd" Background="{TemplateBinding Background}" CornerRadius="7" Padding="{TemplateBinding Padding}" BorderThickness="1" BorderBrush="#2C3B52">
+                        <Border x:Name="Bd" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="7" Padding="{TemplateBinding Padding}">
                             <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
                         </Border>
                         <ControlTemplate.Triggers>
-                            <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="Bd" Property="Background" Value="#253147"/>
-                                <Setter TargetName="Bd" Property="BorderBrush" Value="#3C506E"/>
-                            </Trigger>
-                            <Trigger Property="IsPressed" Value="True">
-                                <Setter TargetName="Bd" Property="Background" Value="#161E2C"/>
-                            </Trigger>
                             <Trigger Property="IsEnabled" Value="False">
                                 <Setter TargetName="Bd" Property="Opacity" Value="0.45"/>
                             </Trigger>
@@ -928,11 +1177,22 @@ function Invoke-RepairAction {
                     </ControlTemplate>
                 </Setter.Value>
             </Setter>
+            <Style.Triggers>
+                <Trigger Property="IsMouseOver" Value="True">
+                    <Setter Property="Background" Value="{Binding BtnSecHoverBrush, Source={StaticResource Theme}}"/>
+                    <Setter Property="BorderBrush" Value="{Binding BorderBtnSecHoverBrush, Source={StaticResource Theme}}"/>
+                </Trigger>
+                <Trigger Property="IsPressed" Value="True">
+                    <Setter Property="Background" Value="{Binding BtnSecPressBrush, Source={StaticResource Theme}}"/>
+                </Trigger>
+            </Style.Triggers>
         </Style>
 
         <Style x:Key="FluentCautionBtn" TargetType="Button">
-            <Setter Property="Background" Value="#33250B"/>
-            <Setter Property="Foreground" Value="#FBBF24"/>
+            <Setter Property="Background" Value="{Binding BtnCautionBgBrush, Source={StaticResource Theme}}"/>
+            <Setter Property="Foreground" Value="{Binding BtnCautionFgBrush, Source={StaticResource Theme}}"/>
+            <Setter Property="BorderBrush" Value="{Binding BtnCautionBorderBrush, Source={StaticResource Theme}}"/>
+            <Setter Property="BorderThickness" Value="1"/>
             <Setter Property="FontWeight" Value="SemiBold"/>
             <Setter Property="FontSize" Value="12.5"/>
             <Setter Property="Padding" Value="14,8"/>
@@ -940,17 +1200,10 @@ function Invoke-RepairAction {
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="Button">
-                        <Border x:Name="Bd" Background="{TemplateBinding Background}" CornerRadius="7" Padding="{TemplateBinding Padding}" BorderThickness="1" BorderBrush="#573E10">
+                        <Border x:Name="Bd" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="7" Padding="{TemplateBinding Padding}">
                             <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
                         </Border>
                         <ControlTemplate.Triggers>
-                            <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="Bd" Property="Background" Value="#46330F"/>
-                                <Setter TargetName="Bd" Property="BorderBrush" Value="#7A5717"/>
-                            </Trigger>
-                            <Trigger Property="IsPressed" Value="True">
-                                <Setter TargetName="Bd" Property="Background" Value="#291E08"/>
-                            </Trigger>
                             <Trigger Property="IsEnabled" Value="False">
                                 <Setter TargetName="Bd" Property="Opacity" Value="0.45"/>
                             </Trigger>
@@ -958,10 +1211,51 @@ function Invoke-RepairAction {
                     </ControlTemplate>
                 </Setter.Value>
             </Setter>
+            <Style.Triggers>
+                <Trigger Property="IsMouseOver" Value="True">
+                    <Setter Property="Background" Value="{Binding BtnCautionHoverBrush, Source={StaticResource Theme}}"/>
+                    <Setter Property="BorderBrush" Value="{Binding BtnCautionHoverBdBrush, Source={StaticResource Theme}}"/>
+                </Trigger>
+                <Trigger Property="IsPressed" Value="True">
+                    <Setter Property="Background" Value="{Binding BtnCautionPressBrush, Source={StaticResource Theme}}"/>
+                </Trigger>
+            </Style.Triggers>
+        </Style>
+
+        <Style x:Key="PillRadio" TargetType="RadioButton">
+            <Setter Property="Foreground" Value="{Binding MutedBrush, Source={StaticResource Theme}}"/>
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="FontSize" Value="12"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Padding" Value="11,5"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="RadioButton">
+                        <Border x:Name="Bd" Background="{TemplateBinding Background}" CornerRadius="5" Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+            <Style.Triggers>
+                <Trigger Property="IsChecked" Value="True">
+                    <Setter Property="Background" Value="{Binding AccentBtnBrush, Source={StaticResource Theme}}"/>
+                    <Setter Property="Foreground" Value="{Binding AccentTextBrush, Source={StaticResource Theme}}"/>
+                </Trigger>
+                <MultiTrigger>
+                    <MultiTrigger.Conditions>
+                        <Condition Property="IsMouseOver" Value="True"/>
+                        <Condition Property="IsChecked" Value="False"/>
+                    </MultiTrigger.Conditions>
+                    <Setter Property="Background" Value="{Binding CardHoverBrush, Source={StaticResource Theme}}"/>
+                    <Setter Property="Foreground" Value="{Binding TextPrimaryBrush, Source={StaticResource Theme}}"/>
+                </MultiTrigger>
+            </Style.Triggers>
         </Style>
 
         <Style x:Key="FluentNavBtn" TargetType="RadioButton">
-            <Setter Property="Foreground" Value="#94A3B8"/>
+            <Setter Property="Foreground" Value="{Binding MutedBrush, Source={StaticResource Theme}}"/>
             <Setter Property="Background" Value="Transparent"/>
             <Setter Property="FontSize" Value="13.5"/>
             <Setter Property="FontWeight" Value="Medium"/>
@@ -977,30 +1271,35 @@ function Invoke-RepairAction {
                                     <ColumnDefinition Width="4"/>
                                     <ColumnDefinition Width="*"/>
                                 </Grid.ColumnDefinitions>
-                                <Border x:Name="Indicator" Grid.Column="0" Width="3" Height="18" CornerRadius="2" Background="#38BDF8" Visibility="Collapsed" HorizontalAlignment="Left" VerticalAlignment="Center"/>
+                                <Border x:Name="Indicator" Grid.Column="0" Width="3" Height="18" CornerRadius="2" Background="{Binding AccentBrush, Source={StaticResource Theme}}" Visibility="Collapsed" HorizontalAlignment="Left" VerticalAlignment="Center"/>
                                 <ContentPresenter Grid.Column="1" Margin="8,0,0,0" VerticalAlignment="Center"/>
                             </Grid>
                         </Border>
                         <ControlTemplate.Triggers>
-                            <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="Bd" Property="Background" Value="#1A2233"/>
-                                <Setter Property="Foreground" Value="#F1F5F9"/>
-                            </Trigger>
                             <Trigger Property="IsChecked" Value="True">
-                                <Setter TargetName="Bd" Property="Background" Value="#1D283A"/>
                                 <Setter TargetName="Indicator" Property="Visibility" Value="Visible"/>
-                                <Setter Property="Foreground" Value="#FFFFFF"/>
-                                <Setter Property="FontWeight" Value="SemiBold"/>
                             </Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
                 </Setter.Value>
             </Setter>
+            <Style.Triggers>
+                <Trigger Property="IsMouseOver" Value="True">
+                    <Setter Property="Background" Value="{Binding CardHoverBrush, Source={StaticResource Theme}}"/>
+                    <Setter Property="Foreground" Value="{Binding TextPrimaryBrush, Source={StaticResource Theme}}"/>
+                </Trigger>
+                <Trigger Property="IsChecked" Value="True">
+                    <Setter Property="Background" Value="{Binding NavActiveBrush, Source={StaticResource Theme}}"/>
+                    <Setter Property="Foreground" Value="{Binding TextPrimaryBrush, Source={StaticResource Theme}}"/>
+                    <Setter Property="FontWeight" Value="SemiBold"/>
+                </Trigger>
+            </Style.Triggers>
         </Style>
 
         <Style x:Key="FilterPillBtn" TargetType="RadioButton">
-            <Setter Property="Foreground" Value="#94A3B8"/>
-            <Setter Property="Background" Value="#171F2E"/>
+            <Setter Property="Foreground" Value="{Binding MutedBrush, Source={StaticResource Theme}}"/>
+            <Setter Property="Background" Value="{Binding CardBrush, Source={StaticResource Theme}}"/>
+            <Setter Property="BorderBrush" Value="{Binding BorderBrush, Source={StaticResource Theme}}"/>
             <Setter Property="FontSize" Value="12"/>
             <Setter Property="FontWeight" Value="SemiBold"/>
             <Setter Property="Padding" Value="12,6"/>
@@ -1009,28 +1308,28 @@ function Invoke-RepairAction {
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="RadioButton">
-                        <Border x:Name="Bd" Background="{TemplateBinding Background}" BorderBrush="#243044" BorderThickness="1" CornerRadius="14" Padding="{TemplateBinding Padding}">
+                        <Border x:Name="Bd" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="1" CornerRadius="14" Padding="{TemplateBinding Padding}">
                             <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
                         </Border>
-                        <ControlTemplate.Triggers>
-                            <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="Bd" Property="Background" Value="#1E293B"/>
-                            </Trigger>
-                            <Trigger Property="IsChecked" Value="True">
-                                <Setter TargetName="Bd" Property="Background" Value="#102A43"/>
-                                <Setter TargetName="Bd" Property="BorderBrush" Value="#38BDF8"/>
-                                <Setter Property="Foreground" Value="#38BDF8"/>
-                            </Trigger>
-                        </ControlTemplate.Triggers>
                     </ControlTemplate>
                 </Setter.Value>
             </Setter>
+            <Style.Triggers>
+                <Trigger Property="IsMouseOver" Value="True">
+                    <Setter Property="Background" Value="{Binding CardHoverBrush, Source={StaticResource Theme}}"/>
+                </Trigger>
+                <Trigger Property="IsChecked" Value="True">
+                    <Setter Property="Background" Value="{Binding PillInfoBgBrush, Source={StaticResource Theme}}"/>
+                    <Setter Property="BorderBrush" Value="{Binding AccentBrush, Source={StaticResource Theme}}"/>
+                    <Setter Property="Foreground" Value="{Binding AccentBrush, Source={StaticResource Theme}}"/>
+                </Trigger>
+            </Style.Triggers>
         </Style>
 
         <Style x:Key="FluentProgressBar" TargetType="ProgressBar">
             <Setter Property="Height" Value="7"/>
-            <Setter Property="Background" Value="#1E293B"/>
-            <Setter Property="Foreground" Value="#38BDF8"/>
+            <Setter Property="Background" Value="{Binding TrackBrush, Source={StaticResource Theme}}"/>
+            <Setter Property="Foreground" Value="{Binding AccentBrush, Source={StaticResource Theme}}"/>
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="ProgressBar">
@@ -1056,7 +1355,7 @@ function Invoke-RepairAction {
                                     <Thumb>
                                         <Thumb.Template>
                                             <ControlTemplate TargetType="Thumb">
-                                                <Border Background="#2D3A4F" CornerRadius="4" Margin="1"/>
+                                                <Border Background="{Binding ScrollThumbBrush, Source={StaticResource Theme}}" CornerRadius="4" Margin="1"/>
                                             </ControlTemplate>
                                         </Thumb.Template>
                                     </Thumb>
@@ -1069,13 +1368,13 @@ function Invoke-RepairAction {
         </Style>
 
         <Style x:Key="FluentDataGrid" TargetType="DataGrid">
-            <Setter Property="Background" Value="#131A26"/>
-            <Setter Property="Foreground" Value="#E2E8F0"/>
-            <Setter Property="BorderBrush" Value="#243044"/>
+            <Setter Property="Background" Value="{Binding SurfaceBrush, Source={StaticResource Theme}}"/>
+            <Setter Property="Foreground" Value="{Binding TextBrush, Source={StaticResource Theme}}"/>
+            <Setter Property="BorderBrush" Value="{Binding BorderBrush, Source={StaticResource Theme}}"/>
             <Setter Property="BorderThickness" Value="1"/>
-            <Setter Property="RowBackground" Value="#151D2B"/>
-            <Setter Property="AlternatingRowBackground" Value="#182232"/>
-            <Setter Property="HorizontalGridLinesBrush" Value="#222E42"/>
+            <Setter Property="RowBackground" Value="{Binding GridRowBgBrush, Source={StaticResource Theme}}"/>
+            <Setter Property="AlternatingRowBackground" Value="{Binding GridAltBgBrush, Source={StaticResource Theme}}"/>
+            <Setter Property="HorizontalGridLinesBrush" Value="{Binding GridLineBrush, Source={StaticResource Theme}}"/>
             <Setter Property="VerticalGridLinesBrush" Value="Transparent"/>
             <Setter Property="GridLinesVisibility" Value="Horizontal"/>
             <Setter Property="HeadersVisibility" Value="Column"/>
@@ -1089,12 +1388,12 @@ function Invoke-RepairAction {
         </Style>
 
         <Style TargetType="DataGridColumnHeader">
-            <Setter Property="Background" Value="#101622"/>
-            <Setter Property="Foreground" Value="#94A3B8"/>
+            <Setter Property="Background" Value="{Binding BgRailBrush, Source={StaticResource Theme}}"/>
+            <Setter Property="Foreground" Value="{Binding MutedBrush, Source={StaticResource Theme}}"/>
             <Setter Property="FontWeight" Value="SemiBold"/>
             <Setter Property="FontSize" Value="11.5"/>
             <Setter Property="Padding" Value="12,10"/>
-            <Setter Property="BorderBrush" Value="#243044"/>
+            <Setter Property="BorderBrush" Value="{Binding BorderBrush, Source={StaticResource Theme}}"/>
             <Setter Property="BorderThickness" Value="0,0,0,1"/>
         </Style>
 
@@ -1112,12 +1411,19 @@ function Invoke-RepairAction {
             </Setter>
             <Style.Triggers>
                 <Trigger Property="IsSelected" Value="True">
-                    <Setter Property="Background" Value="#1D2D44"/>
-                    <Setter Property="Foreground" Value="#FFFFFF"/>
+                    <Setter Property="Background" Value="{Binding GridSelBgBrush, Source={StaticResource Theme}}"/>
+                    <Setter Property="Foreground" Value="{Binding TextPrimaryBrush, Source={StaticResource Theme}}"/>
                 </Trigger>
             </Style.Triggers>
         </Style>
     </Window.Resources>
+
+    <Window.Background>
+        <Binding Path="BgBaseBrush" Source="{StaticResource Theme}"/>
+    </Window.Background>
+    <Window.Foreground>
+        <Binding Path="TextBrush" Source="{StaticResource Theme}"/>
+    </Window.Foreground>
 
     <Grid>
         <Grid.ColumnDefinitions>
@@ -1126,7 +1432,7 @@ function Invoke-RepairAction {
         </Grid.ColumnDefinitions>
 
         <!-- LEFT FLUENT NAVIGATION RAIL -->
-        <Border Grid.Column="0" Background="#101622" BorderBrush="#1E293B" BorderThickness="0,0,1,0">
+        <Border Grid.Column="0" Background="{Binding BgRailBrush, Source={StaticResource Theme}}" BorderBrush="{Binding BorderRailBrush, Source={StaticResource Theme}}" BorderThickness="0,0,1,0">
             <Grid>
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto"/>
@@ -1141,62 +1447,62 @@ function Invoke-RepairAction {
                                 <ColumnDefinition Width="Auto"/>
                                 <ColumnDefinition Width="*"/>
                             </Grid.ColumnDefinitions>
-                            <Border Width="38" Height="38" CornerRadius="9" Background="#102A43" BorderBrush="#1E4976" BorderThickness="1">
+                            <Border Width="38" Height="38" CornerRadius="9" Background="{Binding PillInfoBgBrush, Source={StaticResource Theme}}" BorderBrush="{Binding PillInfoBorderBrush, Source={StaticResource Theme}}" BorderThickness="1">
                                 <Path Data="M12,2 L4,5.5 V11.5 C4,16.8 7.4,21.6 12,23 C16.6,21.6 20,16.8 20,11.5 V5.5 L12,2 Z M10.5,15.5 L7.5,12.5 L8.9,11.1 L10.5,12.7 L15.1,8.1 L16.5,9.5 L10.5,15.5 Z"
-                                      Fill="#38BDF8" Stretch="Uniform" Width="20" Height="20"/>
+                                      Fill="{Binding AccentBrush, Source={StaticResource Theme}}" Stretch="Uniform" Width="20" Height="20"/>
                             </Border>
                             <StackPanel Grid.Column="1" Margin="12,0,0,0" VerticalAlignment="Center">
-                                <TextBlock x:Name="TxtBrandTitle" Text="Windows Security" FontSize="14.5" FontWeight="Bold" Foreground="#FFFFFF" TextTrimming="CharacterEllipsis"/>
-                                <TextBlock Text="&amp; Repair Studio" FontSize="12.5" Foreground="#38BDF8" FontWeight="SemiBold"/>
+                                <TextBlock x:Name="TxtBrandTitle" Text="Windows Security" FontSize="14.5" FontWeight="Bold" Foreground="{Binding TextPrimaryBrush, Source={StaticResource Theme}}" TextTrimming="CharacterEllipsis"/>
+                                <TextBlock Text="&amp; Repair Studio" FontSize="12.5" Foreground="{Binding AccentBrush, Source={StaticResource Theme}}" FontWeight="SemiBold"/>
                             </StackPanel>
                         </Grid>
 
                         <StackPanel Orientation="Horizontal" Margin="0,14,0,0">
-                            <Border Background="#0D2E26" BorderBrush="#154D3E" BorderThickness="1" CornerRadius="10" Padding="8,2" Margin="0,0,6,0">
-                                <TextBlock Text="ADMIN ELEVATED" FontSize="10" FontWeight="Bold" Foreground="#34D399"/>
+                            <Border Background="{Binding PillOkBgBrush, Source={StaticResource Theme}}" BorderBrush="{Binding PillOkBorderBrush, Source={StaticResource Theme}}" BorderThickness="1" CornerRadius="10" Padding="8,2" Margin="0,0,6,0">
+                                <TextBlock Text="ADMIN ELEVATED" FontSize="10" FontWeight="Bold" Foreground="{Binding PillOkFgBrush, Source={StaticResource Theme}}"/>
                             </Border>
-                            <Border Background="#1A2233" BorderBrush="#2C3B52" BorderThickness="1" CornerRadius="10" Padding="8,2">
-                                <TextBlock x:Name="TxtPsBadge" Text="PS" FontSize="10" FontWeight="Bold" Foreground="#94A3B8"/>
+                            <Border Background="{Binding PillNeutralBgBrush, Source={StaticResource Theme}}" BorderBrush="{Binding PillNeutralBorderBrush, Source={StaticResource Theme}}" BorderThickness="1" CornerRadius="10" Padding="8,2">
+                                <TextBlock x:Name="TxtPsBadge" Text="PS" FontSize="10" FontWeight="Bold" Foreground="{Binding PillNeutralFgBrush, Source={StaticResource Theme}}"/>
                             </Border>
                         </StackPanel>
                     </StackPanel>
                 </Border>
 
                 <StackPanel Grid.Row="1" Margin="0,4,0,0">
-                    <TextBlock Text="DIAGNOSTICS" FontSize="10.5" FontWeight="Bold" Foreground="#64748B" Margin="22,6,0,6"/>
-                    <RadioButton x:Name="NavOverview" Style="{StaticResource FluentNavBtn}" IsChecked="True">
+                    <TextBlock Text="DIAGNOSTICS" FontSize="10.5" FontWeight="Bold" Foreground="{Binding DimBrush, Source={StaticResource Theme}}" Margin="22,6,0,6"/>
+                    <RadioButton x:Name="NavOverview" Style="{StaticResource FluentNavBtn}" GroupName="NavGroup" IsChecked="True">
                         <StackPanel Orientation="Horizontal">
-                            <Path Data="M3,13 H11 V3 H3 V13 Z M3,21 H11 V15 H3 V21 Z M13,21 H21 V11 H13 V21 Z M13,3 V9 H21 V3 H13 Z" Fill="#38BDF8" Width="15" Height="15" Stretch="Uniform" Margin="0,0,10,0"/>
+                            <Path Data="M3,13 H11 V3 H3 V13 Z M3,21 H11 V15 H3 V21 Z M13,21 H21 V11 H13 V21 Z M13,3 V9 H21 V3 H13 Z" Fill="{Binding AccentBrush, Source={StaticResource Theme}}" Width="15" Height="15" Stretch="Uniform" Margin="0,0,10,0"/>
                             <TextBlock Text="Overview &amp; Audit" VerticalAlignment="Center"/>
                         </StackPanel>
                     </RadioButton>
-                    <RadioButton x:Name="NavEvents" Style="{StaticResource FluentNavBtn}">
+                    <RadioButton x:Name="NavEvents" Style="{StaticResource FluentNavBtn}" GroupName="NavGroup">
                         <StackPanel Orientation="Horizontal">
-                            <Path Data="M12,2 C6.48,2 2,6.48 2,12 C2,17.52 6.48,22 12,22 C17.52,22 22,17.52 22,12 C22,6.48 17.52,2 12,2 Z M13,17 H11 V15 H13 V17 Z M13,13 H11 V7 H13 V13 Z" Fill="#F59E0B" Width="15" Height="15" Stretch="Uniform" Margin="0,0,10,0"/>
+                            <Path Data="M12,2 C6.48,2 2,6.48 2,12 C2,17.52 6.48,22 12,22 C17.52,22 22,17.52 22,12 C22,6.48 17.52,2 12,2 Z M13,17 H11 V15 H13 V17 Z M13,13 H11 V7 H13 V13 Z" Fill="{Binding ToneWarnBrush, Source={StaticResource Theme}}" Width="15" Height="15" Stretch="Uniform" Margin="0,0,10,0"/>
                             <TextBlock Text="Event Logs (24h)" VerticalAlignment="Center"/>
                         </StackPanel>
                     </RadioButton>
 
-                    <TextBlock Text="REMEDIATION" FontSize="10.5" FontWeight="Bold" Foreground="#64748B" Margin="22,18,0,6"/>
-                    <RadioButton x:Name="NavRepairs" Style="{StaticResource FluentNavBtn}">
+                    <TextBlock Text="REMEDIATION" FontSize="10.5" FontWeight="Bold" Foreground="{Binding DimBrush, Source={StaticResource Theme}}" Margin="22,18,0,6"/>
+                    <RadioButton x:Name="NavRepairs" Style="{StaticResource FluentNavBtn}" GroupName="NavGroup">
                         <StackPanel Orientation="Horizontal">
-                            <Path Data="M22.7,19 L13.6,9.9 C14.5,7.6 14,4.9 12.1,3 C10.1,1 7.1,0.6 4.7,1.7 L9,6 L6,9 L1.6,4.7 C0.4,7.1 0.9,10.1 2.9,12.1 C4.8,14 7.5,14.5 9.8,13.6 L18.9,22.7 C19.3,23.1 19.9,23.1 20.3,22.7 L22.6,20.4 C23.1,20 23.1,19.3 22.7,19 Z" Fill="#10B981" Width="15" Height="15" Stretch="Uniform" Margin="0,0,10,0"/>
+                            <Path Data="M22.7,19 L13.6,9.9 C14.5,7.6 14,4.9 12.1,3 C10.1,1 7.1,0.6 4.7,1.7 L9,6 L6,9 L1.6,4.7 C0.4,7.1 0.9,10.1 2.9,12.1 C4.8,14 7.5,14.5 9.8,13.6 L18.9,22.7 C19.3,23.1 19.9,23.1 20.3,22.7 L22.6,20.4 C23.1,20 23.1,19.3 22.7,19 Z" Fill="{Binding ToneOkBrush, Source={StaticResource Theme}}" Width="15" Height="15" Stretch="Uniform" Margin="0,0,10,0"/>
                             <TextBlock Text="System Repairs (12)" VerticalAlignment="Center"/>
                         </StackPanel>
                     </RadioButton>
-                    <RadioButton x:Name="NavConsole" Style="{StaticResource FluentNavBtn}">
+                    <RadioButton x:Name="NavConsole" Style="{StaticResource FluentNavBtn}" GroupName="NavGroup">
                         <StackPanel Orientation="Horizontal">
-                            <Path Data="M20,4 H4 C2.89,4 2,4.89 2,6 V18 C2,19.11 2.89,20 4,20 H20 C21.11,20 22,19.11 22,18 V6 C22,4.89 21.11,4 20,4 Z M7.5,15.5 L6.09,14.09 L9.17,11 L6.09,7.91 L7.5,6.5 L12,11 L7.5,15.5 Z M18,16 H12 V14 H18 V16 Z" Fill="#94A3B8" Width="15" Height="15" Stretch="Uniform" Margin="0,0,10,0"/>
+                            <Path Data="M20,4 H4 C2.89,4 2,4.89 2,6 V18 C2,19.11 2.89,20 4,20 H20 C21.11,20 22,19.11 22,18 V6 C22,4.89 21.11,4 20,4 Z M7.5,15.5 L6.09,14.09 L9.17,11 L6.09,7.91 L7.5,6.5 L12,11 L7.5,15.5 Z M18,16 H12 V14 H18 V16 Z" Fill="{Binding MutedBrush, Source={StaticResource Theme}}" Width="15" Height="15" Stretch="Uniform" Margin="0,0,10,0"/>
                             <TextBlock Text="Execution Console" VerticalAlignment="Center"/>
                         </StackPanel>
                     </RadioButton>
                 </StackPanel>
 
-                <Border Grid.Row="2" BorderBrush="#1E293B" BorderThickness="0,1,0,0" Padding="16,14">
+                <Border Grid.Row="2" BorderBrush="{Binding BorderRailBrush, Source={StaticResource Theme}}" BorderThickness="0,1,0,0" Padding="16,14">
                     <StackPanel>
-                        <TextBlock x:Name="TxtHostFooter" Text="Host: Loading..." FontSize="11.5" Foreground="#CBD5E1" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
-                        <TextBlock x:Name="TxtOsFooter" Text="Detecting OS..." FontSize="11" Foreground="#94A3B8" Margin="0,2,0,2" TextTrimming="CharacterEllipsis"/>
-                        <TextBlock x:Name="TxtOsBuildFooter" Text="" FontSize="10.5" Foreground="#64748B" Margin="0,0,0,12" TextTrimming="CharacterEllipsis"/>
+                        <TextBlock x:Name="TxtHostFooter" Text="Host: Loading..." FontSize="11.5" Foreground="{Binding TextSecondaryBrush, Source={StaticResource Theme}}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+                        <TextBlock x:Name="TxtOsFooter" Text="Detecting OS..." FontSize="11" Foreground="{Binding MutedBrush, Source={StaticResource Theme}}" Margin="0,2,0,2" TextTrimming="CharacterEllipsis"/>
+                        <TextBlock x:Name="TxtOsBuildFooter" Text="" FontSize="10.5" Foreground="{Binding DimBrush, Source={StaticResource Theme}}" Margin="0,0,0,12" TextTrimming="CharacterEllipsis"/>
                         <Button x:Name="BtnRescanSide" Style="{StaticResource FluentSecondaryBtn}" Content="Rescan Audit Only"/>
                     </StackPanel>
                 </Border>
@@ -1210,7 +1516,7 @@ function Invoke-RepairAction {
                 <RowDefinition Height="*"/>
             </Grid.RowDefinitions>
 
-            <Border Grid.Row="0" Background="#0E141F" BorderBrush="#1E293B" BorderThickness="0,0,0,1" Padding="26,0">
+            <Border Grid.Row="0" Background="{Binding BgHeaderBrush, Source={StaticResource Theme}}" BorderBrush="{Binding BorderRailBrush, Source={StaticResource Theme}}" BorderThickness="0,0,0,1" Padding="26,0">
                 <Grid>
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*"/>
@@ -1218,13 +1524,29 @@ function Invoke-RepairAction {
                     </Grid.ColumnDefinitions>
 
                     <StackPanel VerticalAlignment="Center">
-                        <TextBlock x:Name="TxtPageTitle" Text="Security &amp; System Health Overview" FontSize="20" FontWeight="SemiBold" Foreground="#FFFFFF"/>
-                        <TextBlock x:Name="TxtPageSubtitle" Text="Non-destructive Phase 1 audit — no repairs executed on startup." FontSize="12.5" Foreground="#94A3B8" Margin="0,2,0,0"/>
+                        <TextBlock x:Name="TxtPageTitle" Text="Security &amp; System Health Overview" FontSize="20" FontWeight="SemiBold" Foreground="{Binding TextPrimaryBrush, Source={StaticResource Theme}}"/>
+                        <TextBlock x:Name="TxtPageSubtitle" Text="Non-destructive Phase 1 audit - no repairs executed on startup." FontSize="12.5" Foreground="{Binding MutedBrush, Source={StaticResource Theme}}" Margin="0,2,0,0"/>
                     </StackPanel>
 
                     <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
-                        <Border x:Name="StatusPillBorder" Background="#102A43" BorderBrush="#1E4976" BorderThickness="1" CornerRadius="14" Padding="12,5" Margin="0,0,12,0" VerticalAlignment="Center">
-                            <TextBlock x:Name="TxtGlobalStatus" Text="Scanning system..." FontSize="12" FontWeight="SemiBold" Foreground="#38BDF8"/>
+                        <!-- Auto / Dark / Light Theme Segmented Pill -->
+                        <Border Background="{Binding ConsoleBrush, Source={StaticResource Theme}}"
+                                BorderBrush="{Binding BorderBrush, Source={StaticResource Theme}}"
+                                BorderThickness="1"
+                                CornerRadius="7"
+                                Padding="3"
+                                Margin="0,0,12,0"
+                                VerticalAlignment="Center"
+                                ToolTip="Theme mode (Auto follows Windows Light/Dark preference)">
+                            <StackPanel Orientation="Horizontal">
+                                <RadioButton x:Name="RbThemeAuto" Content="Auto" Style="{StaticResource PillRadio}" GroupName="ThemeGroup" IsChecked="True"/>
+                                <RadioButton x:Name="RbThemeDark" Content="Dark" Style="{StaticResource PillRadio}" GroupName="ThemeGroup" Margin="2,0"/>
+                                <RadioButton x:Name="RbThemeLight" Content="Light" Style="{StaticResource PillRadio}" GroupName="ThemeGroup"/>
+                            </StackPanel>
+                        </Border>
+
+                        <Border x:Name="StatusPillBorder" Background="{Binding PillInfoBgBrush, Source={StaticResource Theme}}" BorderBrush="{Binding PillInfoBorderBrush, Source={StaticResource Theme}}" BorderThickness="1" CornerRadius="14" Padding="12,5" Margin="0,0,12,0" VerticalAlignment="Center">
+                            <TextBlock x:Name="TxtGlobalStatus" Text="Scanning system..." FontSize="12" FontWeight="SemiBold" Foreground="{Binding PillInfoFgBrush, Source={StaticResource Theme}}"/>
                         </Border>
                         <Button x:Name="BtnTopRunAll" Style="{StaticResource FluentPrimaryBtn}" Content="Run All 12 Repairs"/>
                     </StackPanel>
@@ -1235,7 +1557,7 @@ function Invoke-RepairAction {
             <ScrollViewer x:Name="ViewOverview" Grid.Row="1" VerticalScrollBarVisibility="Auto" Padding="26,22">
                 <StackPanel>
 
-                    <Border Background="#131A26" BorderBrush="#243044" BorderThickness="1" CornerRadius="12" Padding="22,18" Margin="0,0,0,18">
+                    <Border Background="{Binding SurfaceBrush, Source={StaticResource Theme}}" BorderBrush="{Binding BorderBrush, Source={StaticResource Theme}}" BorderThickness="1" CornerRadius="12" Padding="22,18" Margin="0,0,0,18">
                         <Grid>
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*"/>
@@ -1243,19 +1565,19 @@ function Invoke-RepairAction {
                             </Grid.ColumnDefinitions>
                             <StackPanel VerticalAlignment="Center" Margin="0,0,24,0">
                                 <StackPanel Orientation="Horizontal">
-                                    <TextBlock Text="System Posture Score" FontSize="14" FontWeight="SemiBold" Foreground="#FFFFFF"/>
-                                    <Border x:Name="HeroBadge" Background="#102A43" BorderBrush="#1E4976" BorderThickness="1" CornerRadius="10" Padding="9,2" Margin="10,0,0,0">
-                                        <TextBlock x:Name="TxtHeroBadge" Text="AUDITING" FontSize="10.5" FontWeight="Bold" Foreground="#38BDF8"/>
+                                    <TextBlock Text="System Posture Score" FontSize="14" FontWeight="SemiBold" Foreground="{Binding TextPrimaryBrush, Source={StaticResource Theme}}"/>
+                                    <Border x:Name="HeroBadge" Background="{Binding PillInfoBgBrush, Source={StaticResource Theme}}" BorderBrush="{Binding PillInfoBorderBrush, Source={StaticResource Theme}}" BorderThickness="1" CornerRadius="10" Padding="9,2" Margin="10,0,0,0">
+                                        <TextBlock x:Name="TxtHeroBadge" Text="AUDITING" FontSize="10.5" FontWeight="Bold" Foreground="{Binding PillInfoFgBrush, Source={StaticResource Theme}}"/>
                                     </Border>
                                 </StackPanel>
-                                <TextBlock x:Name="TxtHeroSummary" Text="Running read-only security, SMART disk, LPE service path, and event log checks..." FontSize="12.5" Foreground="#94A3B8" Margin="0,6,0,12" TextWrapping="Wrap"/>
+                                <TextBlock x:Name="TxtHeroSummary" Text="Running read-only security, SMART disk, LPE service path, and event log checks..." FontSize="12.5" Foreground="{Binding MutedBrush, Source={StaticResource Theme}}" Margin="0,6,0,12" TextWrapping="Wrap"/>
                                 <ProgressBar x:Name="PbHealthScore" Style="{StaticResource FluentProgressBar}" Maximum="100" Value="0"/>
                             </StackPanel>
 
-                            <Border Grid.Column="1" Background="#171F2E" BorderBrush="#243044" BorderThickness="1" CornerRadius="10" Padding="22,12" MinWidth="135">
+                            <Border Grid.Column="1" Background="{Binding CardBrush, Source={StaticResource Theme}}" BorderBrush="{Binding BorderBrush, Source={StaticResource Theme}}" BorderThickness="1" CornerRadius="10" Padding="22,12" MinWidth="135">
                                 <StackPanel HorizontalAlignment="Center">
-                                    <TextBlock x:Name="TxtHealthScoreNum" Text="--" FontSize="30" FontWeight="Bold" Foreground="#38BDF8" HorizontalAlignment="Center"/>
-                                    <TextBlock Text="OUT OF 100" FontSize="10" FontWeight="Bold" Foreground="#64748B" HorizontalAlignment="Center"/>
+                                    <TextBlock x:Name="TxtHealthScoreNum" Text="--" FontSize="30" FontWeight="Bold" Foreground="{Binding AccentBrush, Source={StaticResource Theme}}" HorizontalAlignment="Center"/>
+                                    <TextBlock Text="OUT OF 100" FontSize="10" FontWeight="Bold" Foreground="{Binding DimBrush, Source={StaticResource Theme}}" HorizontalAlignment="Center"/>
                                 </StackPanel>
                             </Border>
                         </Grid>
@@ -1273,35 +1595,35 @@ function Invoke-RepairAction {
                             <ColumnDefinition Width="*"/>
                         </Grid.ColumnDefinitions>
 
-                        <Border Grid.Column="0" Background="#171F2E" BorderBrush="#243044" BorderThickness="1" CornerRadius="11" Padding="18,16">
+                        <Border Grid.Column="0" Background="{Binding CardBrush, Source={StaticResource Theme}}" BorderBrush="{Binding BorderBrush, Source={StaticResource Theme}}" BorderThickness="1" CornerRadius="11" Padding="18,16">
                             <StackPanel>
-                                <TextBlock Text="BITLOCKER (C:)" FontSize="11" FontWeight="Bold" Foreground="#64748B"/>
-                                <TextBlock x:Name="TxtKpiBitLocker" Text="--" FontSize="18" FontWeight="Bold" Foreground="#F1F5F9" Margin="0,6,0,4"/>
-                                <TextBlock x:Name="TxtKpiBitLockerSub" Text="Checking..." FontSize="12" Foreground="#94A3B8" TextTrimming="CharacterEllipsis"/>
+                                <TextBlock Text="BITLOCKER (C:)" FontSize="11" FontWeight="Bold" Foreground="{Binding DimBrush, Source={StaticResource Theme}}"/>
+                                <TextBlock x:Name="TxtKpiBitLocker" Text="--" FontSize="18" FontWeight="Bold" Foreground="{Binding TextBrush, Source={StaticResource Theme}}" Margin="0,6,0,4"/>
+                                <TextBlock x:Name="TxtKpiBitLockerSub" Text="Checking..." FontSize="12" Foreground="{Binding MutedBrush, Source={StaticResource Theme}}" TextTrimming="CharacterEllipsis"/>
                             </StackPanel>
                         </Border>
 
-                        <Border Grid.Column="2" Background="#171F2E" BorderBrush="#243044" BorderThickness="1" CornerRadius="11" Padding="18,16">
+                        <Border Grid.Column="2" Background="{Binding CardBrush, Source={StaticResource Theme}}" BorderBrush="{Binding BorderBrush, Source={StaticResource Theme}}" BorderThickness="1" CornerRadius="11" Padding="18,16">
                             <StackPanel>
-                                <TextBlock Text="DEFENDER &amp; CFA" FontSize="11" FontWeight="Bold" Foreground="#64748B"/>
-                                <TextBlock x:Name="TxtKpiDefender" Text="--" FontSize="18" FontWeight="Bold" Foreground="#F1F5F9" Margin="0,6,0,4"/>
-                                <TextBlock x:Name="TxtKpiDefenderSub" Text="Checking..." FontSize="12" Foreground="#94A3B8" TextTrimming="CharacterEllipsis"/>
+                                <TextBlock Text="DEFENDER &amp; CFA" FontSize="11" FontWeight="Bold" Foreground="{Binding DimBrush, Source={StaticResource Theme}}"/>
+                                <TextBlock x:Name="TxtKpiDefender" Text="--" FontSize="18" FontWeight="Bold" Foreground="{Binding TextBrush, Source={StaticResource Theme}}" Margin="0,6,0,4"/>
+                                <TextBlock x:Name="TxtKpiDefenderSub" Text="Checking..." FontSize="12" Foreground="{Binding MutedBrush, Source={StaticResource Theme}}" TextTrimming="CharacterEllipsis"/>
                             </StackPanel>
                         </Border>
 
-                        <Border Grid.Column="4" Background="#171F2E" BorderBrush="#243044" BorderThickness="1" CornerRadius="11" Padding="18,16">
+                        <Border Grid.Column="4" Background="{Binding CardBrush, Source={StaticResource Theme}}" BorderBrush="{Binding BorderBrush, Source={StaticResource Theme}}" BorderThickness="1" CornerRadius="11" Padding="18,16">
                             <StackPanel>
-                                <TextBlock Text="LPE SERVICE PATHS" FontSize="11" FontWeight="Bold" Foreground="#64748B"/>
-                                <TextBlock x:Name="TxtKpiUnquoted" Text="--" FontSize="18" FontWeight="Bold" Foreground="#F1F5F9" Margin="0,6,0,4"/>
-                                <TextBlock x:Name="TxtKpiUnquotedSub" Text="Checking..." FontSize="12" Foreground="#94A3B8" TextTrimming="CharacterEllipsis"/>
+                                <TextBlock Text="LPE SERVICE PATHS" FontSize="11" FontWeight="Bold" Foreground="{Binding DimBrush, Source={StaticResource Theme}}"/>
+                                <TextBlock x:Name="TxtKpiUnquoted" Text="--" FontSize="18" FontWeight="Bold" Foreground="{Binding TextBrush, Source={StaticResource Theme}}" Margin="0,6,0,4"/>
+                                <TextBlock x:Name="TxtKpiUnquotedSub" Text="Checking..." FontSize="12" Foreground="{Binding MutedBrush, Source={StaticResource Theme}}" TextTrimming="CharacterEllipsis"/>
                             </StackPanel>
                         </Border>
 
-                        <Border Grid.Column="6" Background="#171F2E" BorderBrush="#243044" BorderThickness="1" CornerRadius="11" Padding="18,16">
+                        <Border Grid.Column="6" Background="{Binding CardBrush, Source={StaticResource Theme}}" BorderBrush="{Binding BorderBrush, Source={StaticResource Theme}}" BorderThickness="1" CornerRadius="11" Padding="18,16">
                             <StackPanel>
-                                <TextBlock Text="24H CRIT / ERRORS" FontSize="11" FontWeight="Bold" Foreground="#64748B"/>
-                                <TextBlock x:Name="TxtKpiEvents" Text="--" FontSize="18" FontWeight="Bold" Foreground="#F1F5F9" Margin="0,6,0,4"/>
-                                <TextBlock x:Name="TxtKpiEventsSub" Text="Checking..." FontSize="12" Foreground="#94A3B8" TextTrimming="CharacterEllipsis"/>
+                                <TextBlock Text="24H CRIT / ERRORS" FontSize="11" FontWeight="Bold" Foreground="{Binding DimBrush, Source={StaticResource Theme}}"/>
+                                <TextBlock x:Name="TxtKpiEvents" Text="--" FontSize="18" FontWeight="Bold" Foreground="{Binding TextBrush, Source={StaticResource Theme}}" Margin="0,6,0,4"/>
+                                <TextBlock x:Name="TxtKpiEventsSub" Text="Checking..." FontSize="12" Foreground="{Binding MutedBrush, Source={StaticResource Theme}}" TextTrimming="CharacterEllipsis"/>
                             </StackPanel>
                         </Border>
                     </Grid>
@@ -1313,73 +1635,73 @@ function Invoke-RepairAction {
                             <ColumnDefinition Width="*"/>
                         </Grid.ColumnDefinitions>
 
-                        <Border Grid.Column="0" Background="#171F2E" BorderBrush="#243044" BorderThickness="1" CornerRadius="11" Padding="20,18">
+                        <Border Grid.Column="0" Background="{Binding CardBrush, Source={StaticResource Theme}}" BorderBrush="{Binding BorderBrush, Source={StaticResource Theme}}" BorderThickness="1" CornerRadius="11" Padding="20,18">
                             <StackPanel>
-                                <TextBlock Text="Security Controls &amp; Ransomware Protection" FontSize="14.5" FontWeight="SemiBold" Foreground="#38BDF8" Margin="0,0,0,14"/>
+                                <TextBlock Text="Security Controls &amp; Ransomware Protection" FontSize="14.5" FontWeight="SemiBold" Foreground="{Binding AccentBrush, Source={StaticResource Theme}}" Margin="0,0,0,14"/>
 
                                 <Grid Margin="0,0,0,10">
-                                    <TextBlock Text="BitLocker Volume Status (C:)" FontSize="12.5" Foreground="#CBD5E1" VerticalAlignment="Center"/>
-                                    <Border x:Name="PillBitLocker" HorizontalAlignment="Right" Background="#102A43" BorderBrush="#1E4976" BorderThickness="1" CornerRadius="10" Padding="10,3">
-                                        <TextBlock x:Name="TxtPillBitLocker" Text="..." FontSize="11.5" FontWeight="SemiBold" Foreground="#38BDF8"/>
+                                    <TextBlock Text="BitLocker Volume Status (C:)" FontSize="12.5" Foreground="{Binding TextSecondaryBrush, Source={StaticResource Theme}}" VerticalAlignment="Center"/>
+                                    <Border x:Name="PillBitLocker" HorizontalAlignment="Right" Background="{Binding PillInfoBgBrush, Source={StaticResource Theme}}" BorderBrush="{Binding PillInfoBorderBrush, Source={StaticResource Theme}}" BorderThickness="1" CornerRadius="10" Padding="10,3">
+                                        <TextBlock x:Name="TxtPillBitLocker" Text="..." FontSize="11.5" FontWeight="SemiBold" Foreground="{Binding PillInfoFgBrush, Source={StaticResource Theme}}"/>
                                     </Border>
                                 </Grid>
 
                                 <Grid Margin="0,0,0,10">
-                                    <TextBlock Text="Controlled Folder Access" FontSize="12.5" Foreground="#CBD5E1" VerticalAlignment="Center"/>
-                                    <Border x:Name="PillCFA" HorizontalAlignment="Right" Background="#102A43" BorderBrush="#1E4976" BorderThickness="1" CornerRadius="10" Padding="10,3">
-                                        <TextBlock x:Name="TxtPillCFA" Text="..." FontSize="11.5" FontWeight="SemiBold" Foreground="#38BDF8"/>
+                                    <TextBlock Text="Controlled Folder Access" FontSize="12.5" Foreground="{Binding TextSecondaryBrush, Source={StaticResource Theme}}" VerticalAlignment="Center"/>
+                                    <Border x:Name="PillCFA" HorizontalAlignment="Right" Background="{Binding PillInfoBgBrush, Source={StaticResource Theme}}" BorderBrush="{Binding PillInfoBorderBrush, Source={StaticResource Theme}}" BorderThickness="1" CornerRadius="10" Padding="10,3">
+                                        <TextBlock x:Name="TxtPillCFA" Text="..." FontSize="11.5" FontWeight="SemiBold" Foreground="{Binding PillInfoFgBrush, Source={StaticResource Theme}}"/>
                                     </Border>
                                 </Grid>
 
                                 <Grid Margin="0,0,0,10">
-                                    <TextBlock Text="Defender Real-Time Protection" FontSize="12.5" Foreground="#CBD5E1" VerticalAlignment="Center"/>
-                                    <Border x:Name="PillRTP" HorizontalAlignment="Right" Background="#102A43" BorderBrush="#1E4976" BorderThickness="1" CornerRadius="10" Padding="10,3">
-                                        <TextBlock x:Name="TxtPillRTP" Text="..." FontSize="11.5" FontWeight="SemiBold" Foreground="#38BDF8"/>
+                                    <TextBlock Text="Defender Real-Time Protection" FontSize="12.5" Foreground="{Binding TextSecondaryBrush, Source={StaticResource Theme}}" VerticalAlignment="Center"/>
+                                    <Border x:Name="PillRTP" HorizontalAlignment="Right" Background="{Binding PillInfoBgBrush, Source={StaticResource Theme}}" BorderBrush="{Binding PillInfoBorderBrush, Source={StaticResource Theme}}" BorderThickness="1" CornerRadius="10" Padding="10,3">
+                                        <TextBlock x:Name="TxtPillRTP" Text="..." FontSize="11.5" FontWeight="SemiBold" Foreground="{Binding PillInfoFgBrush, Source={StaticResource Theme}}"/>
                                     </Border>
                                 </Grid>
 
-                                <Border Height="1" Background="#243044" Margin="0,6,0,12"/>
+                                <Border Height="1" Background="{Binding BorderBrush, Source={StaticResource Theme}}" Margin="0,6,0,12"/>
 
                                 <Grid Margin="0,0,0,6">
-                                    <TextBlock Text="Antivirus Signature Age" FontSize="12.5" Foreground="#94A3B8"/>
-                                    <TextBlock x:Name="TxtSigAge" Text="--" FontSize="12.5" FontWeight="SemiBold" Foreground="#F1F5F9" HorizontalAlignment="Right"/>
+                                    <TextBlock Text="Antivirus Signature Age" FontSize="12.5" Foreground="{Binding MutedBrush, Source={StaticResource Theme}}"/>
+                                    <TextBlock x:Name="TxtSigAge" Text="--" FontSize="12.5" FontWeight="SemiBold" Foreground="{Binding TextBrush, Source={StaticResource Theme}}" HorizontalAlignment="Right"/>
                                 </Grid>
                                 <Grid>
-                                    <TextBlock Text="Last Quick Scan" FontSize="12.5" Foreground="#94A3B8"/>
-                                    <TextBlock x:Name="TxtQuickScanAge" Text="--" FontSize="12.5" FontWeight="SemiBold" Foreground="#F1F5F9" HorizontalAlignment="Right"/>
+                                    <TextBlock Text="Last Quick Scan" FontSize="12.5" Foreground="{Binding MutedBrush, Source={StaticResource Theme}}"/>
+                                    <TextBlock x:Name="TxtQuickScanAge" Text="--" FontSize="12.5" FontWeight="SemiBold" Foreground="{Binding TextBrush, Source={StaticResource Theme}}" HorizontalAlignment="Right"/>
                                 </Grid>
                             </StackPanel>
                         </Border>
 
-                        <Border Grid.Column="2" Background="#171F2E" BorderBrush="#243044" BorderThickness="1" CornerRadius="11" Padding="20,18">
+                        <Border Grid.Column="2" Background="{Binding CardBrush, Source={StaticResource Theme}}" BorderBrush="{Binding BorderBrush, Source={StaticResource Theme}}" BorderThickness="1" CornerRadius="11" Padding="20,18">
                             <StackPanel>
-                                <TextBlock Text="Physical Storage Health (SMART)" FontSize="14.5" FontWeight="SemiBold" Foreground="#38BDF8" Margin="0,0,0,14"/>
+                                <TextBlock Text="Physical Storage Health (SMART)" FontSize="14.5" FontWeight="SemiBold" Foreground="{Binding AccentBrush, Source={StaticResource Theme}}" Margin="0,0,0,14"/>
                                 <StackPanel x:Name="PanelDrivesList"/>
                             </StackPanel>
                         </Border>
                     </Grid>
 
-                    <Border Background="#171F2E" BorderBrush="#243044" BorderThickness="1" CornerRadius="11" Padding="20,18" Margin="0,0,0,18">
+                    <Border Background="{Binding CardBrush, Source={StaticResource Theme}}" BorderBrush="{Binding BorderBrush, Source={StaticResource Theme}}" BorderThickness="1" CornerRadius="11" Padding="20,18" Margin="0,0,0,18">
                         <StackPanel>
                             <Grid Margin="0,0,0,12">
-                                <TextBlock Text="Unquoted Service Paths (Privilege Escalation Audit)" FontSize="14.5" FontWeight="SemiBold" Foreground="#38BDF8" VerticalAlignment="Center"/>
-                                <Border x:Name="PillUnquoted" HorizontalAlignment="Right" Background="#102A43" BorderBrush="#1E4976" BorderThickness="1" CornerRadius="10" Padding="10,3">
-                                    <TextBlock x:Name="TxtPillUnquoted" Text="Scanning..." FontSize="11.5" FontWeight="SemiBold" Foreground="#38BDF8"/>
+                                <TextBlock Text="Unquoted Service Paths (Privilege Escalation Audit)" FontSize="14.5" FontWeight="SemiBold" Foreground="{Binding AccentBrush, Source={StaticResource Theme}}" VerticalAlignment="Center"/>
+                                <Border x:Name="PillUnquoted" HorizontalAlignment="Right" Background="{Binding PillInfoBgBrush, Source={StaticResource Theme}}" BorderBrush="{Binding PillInfoBorderBrush, Source={StaticResource Theme}}" BorderThickness="1" CornerRadius="10" Padding="10,3">
+                                    <TextBlock x:Name="TxtPillUnquoted" Text="Scanning..." FontSize="11.5" FontWeight="SemiBold" Foreground="{Binding PillInfoFgBrush, Source={StaticResource Theme}}"/>
                                 </Border>
                             </Grid>
                             <StackPanel x:Name="PanelUnquotedList"/>
                         </StackPanel>
                     </Border>
 
-                    <Border Background="#171F2E" BorderBrush="#243044" BorderThickness="1" CornerRadius="11" Padding="20,18">
+                    <Border Background="{Binding CardBrush, Source={StaticResource Theme}}" BorderBrush="{Binding BorderBrush, Source={StaticResource Theme}}" BorderThickness="1" CornerRadius="11" Padding="20,18">
                         <Grid>
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*"/>
                                 <ColumnDefinition Width="Auto"/>
                             </Grid.ColumnDefinitions>
                             <StackPanel>
-                                <TextBlock Text="Repair Readiness Preview (No Changes Applied Yet)" FontSize="14.5" FontWeight="SemiBold" Foreground="#38BDF8" Margin="0,0,0,10"/>
-                                <TextBlock x:Name="TxtReadinessSummary" Text="Checking Windows.old, package managers, and fixed volumes..." FontSize="12.5" Foreground="#CBD5E1" TextWrapping="Wrap"/>
+                                <TextBlock Text="Repair Readiness Preview (No Changes Applied Yet)" FontSize="14.5" FontWeight="SemiBold" Foreground="{Binding AccentBrush, Source={StaticResource Theme}}" Margin="0,0,0,10"/>
+                                <TextBlock x:Name="TxtReadinessSummary" Text="Checking Windows.old, package managers, and fixed volumes..." FontSize="12.5" Foreground="{Binding TextSecondaryBrush, Source={StaticResource Theme}}" TextWrapping="Wrap"/>
                             </StackPanel>
                             <Button x:Name="BtnGoToRepairs" Grid.Column="1" Style="{StaticResource FluentPrimaryBtn}" Content="Open System Repairs" VerticalAlignment="Center" Margin="18,0,0,0"/>
                         </Grid>
@@ -1395,14 +1717,14 @@ function Invoke-RepairAction {
                     <RowDefinition Height="*"/>
                 </Grid.RowDefinitions>
 
-                <Border Grid.Row="0" Background="#171F2E" BorderBrush="#243044" BorderThickness="1" CornerRadius="11" Padding="18,14" Margin="0,0,0,14">
+                <Border Grid.Row="0" Background="{Binding CardBrush, Source={StaticResource Theme}}" BorderBrush="{Binding BorderBrush, Source={StaticResource Theme}}" BorderThickness="1" CornerRadius="11" Padding="18,14" Margin="0,0,0,14">
                     <Grid>
                         <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                            <RadioButton x:Name="FilterAllEvents" Style="{StaticResource FilterPillBtn}" Content="All (0)" IsChecked="True"/>
-                            <RadioButton x:Name="FilterCritErr" Style="{StaticResource FilterPillBtn}" Content="Critical &amp; Errors (0)"/>
-                            <RadioButton x:Name="FilterWarnings" Style="{StaticResource FilterPillBtn}" Content="Warnings (0)"/>
+                            <RadioButton x:Name="FilterAllEvents" Style="{StaticResource FilterPillBtn}" GroupName="EventFilterGroup" Content="All (0)" IsChecked="True"/>
+                            <RadioButton x:Name="FilterCritErr" Style="{StaticResource FilterPillBtn}" GroupName="EventFilterGroup" Content="Critical &amp; Errors (0)"/>
+                            <RadioButton x:Name="FilterWarnings" Style="{StaticResource FilterPillBtn}" GroupName="EventFilterGroup" Content="Warnings (0)"/>
                         </StackPanel>
-                        <TextBlock x:Name="TxtEventsHint" Text="Harvested safely before any repair flushes logs." FontSize="12" Foreground="#94A3B8" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+                        <TextBlock x:Name="TxtEventsHint" Text="Harvested safely before any repair flushes logs." FontSize="12" Foreground="{Binding MutedBrush, Source={StaticResource Theme}}" HorizontalAlignment="Right" VerticalAlignment="Center"/>
                     </Grid>
                 </Border>
 
@@ -1426,7 +1748,7 @@ function Invoke-RepairAction {
                     <RowDefinition Height="Auto"/>
                 </Grid.RowDefinitions>
 
-                <Border Grid.Row="0" Background="#131A26" BorderBrush="#243044" BorderThickness="1" CornerRadius="12" Padding="20,16" Margin="0,0,0,14">
+                <Border Grid.Row="0" Background="{Binding SurfaceBrush, Source={StaticResource Theme}}" BorderBrush="{Binding BorderBrush, Source={StaticResource Theme}}" BorderThickness="1" CornerRadius="12" Padding="20,16" Margin="0,0,0,14">
                     <Grid>
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="*"/>
@@ -1435,8 +1757,8 @@ function Invoke-RepairAction {
 
                         <StackPanel Margin="0,0,20,0" VerticalAlignment="Center">
                             <Grid Margin="0,0,0,8">
-                                <TextBlock Text="Remediation &amp; Maintenance Queue" FontSize="14.5" FontWeight="SemiBold" Foreground="#FFFFFF"/>
-                                <TextBlock x:Name="TxtRepairCounter" Text="0 / 12 Executed" FontSize="12.5" FontWeight="SemiBold" Foreground="#38BDF8" HorizontalAlignment="Right"/>
+                                <TextBlock Text="Remediation &amp; Maintenance Queue" FontSize="14.5" FontWeight="SemiBold" Foreground="{Binding TextPrimaryBrush, Source={StaticResource Theme}}"/>
+                                <TextBlock x:Name="TxtRepairCounter" Text="0 / 12 Executed" FontSize="12.5" FontWeight="SemiBold" Foreground="{Binding AccentBrush, Source={StaticResource Theme}}" HorizontalAlignment="Right"/>
                             </Grid>
                             <ProgressBar x:Name="PbRepairProgress" Style="{StaticResource FluentProgressBar}" Maximum="12" Value="0"/>
                         </StackPanel>
@@ -1452,14 +1774,14 @@ function Invoke-RepairAction {
                     <StackPanel x:Name="PanelRepairCards" Margin="0,0,6,0"/>
                 </ScrollViewer>
 
-                <Border Grid.Row="2" Background="#0D121B" BorderBrush="#243044" BorderThickness="1" CornerRadius="9" Padding="14,10" Margin="0,12,0,0">
+                <Border Grid.Row="2" Background="{Binding ConsoleBrush, Source={StaticResource Theme}}" BorderBrush="{Binding BorderBrush, Source={StaticResource Theme}}" BorderThickness="1" CornerRadius="9" Padding="14,10" Margin="0,12,0,0">
                     <Grid>
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="Auto"/>
                             <ColumnDefinition Width="*"/>
                         </Grid.ColumnDefinitions>
-                        <TextBlock Text="LATEST:" FontSize="11" FontWeight="Bold" Foreground="#38BDF8" Margin="0,0,10,0" VerticalAlignment="Center"/>
-                        <TextBlock x:Name="TxtMiniLog" Grid.Column="1" Text="Ready. Run all repairs at once or click Run on any individual module." FontFamily="Cascadia Mono, Consolas" FontSize="12" Foreground="#CBD5E1" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
+                        <TextBlock Text="LATEST:" FontSize="11" FontWeight="Bold" Foreground="{Binding AccentBrush, Source={StaticResource Theme}}" Margin="0,0,10,0" VerticalAlignment="Center"/>
+                        <TextBlock x:Name="TxtMiniLog" Grid.Column="1" Text="Ready. Run all repairs at once or click Run on any individual module." FontFamily="Cascadia Mono, Consolas" FontSize="12" Foreground="{Binding TextSecondaryBrush, Source={StaticResource Theme}}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
                     </Grid>
                 </Border>
             </Grid>
@@ -1471,9 +1793,9 @@ function Invoke-RepairAction {
                     <RowDefinition Height="*"/>
                 </Grid.RowDefinitions>
 
-                <Border Grid.Row="0" Background="#171F2E" BorderBrush="#243044" BorderThickness="1" CornerRadius="11" Padding="18,12" Margin="0,0,0,14">
+                <Border Grid.Row="0" Background="{Binding CardBrush, Source={StaticResource Theme}}" BorderBrush="{Binding BorderBrush, Source={StaticResource Theme}}" BorderThickness="1" CornerRadius="11" Padding="18,12" Margin="0,0,0,14">
                     <Grid>
-                        <TextBlock Text="Real-Time Execution Transcript" FontSize="14" FontWeight="SemiBold" Foreground="#FFFFFF" VerticalAlignment="Center"/>
+                        <TextBlock Text="Real-Time Execution Transcript" FontSize="14" FontWeight="SemiBold" Foreground="{Binding TextPrimaryBrush, Source={StaticResource Theme}}" VerticalAlignment="Center"/>
                         <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
                             <Button x:Name="BtnCopyConsole" Style="{StaticResource FluentSecondaryBtn}" Content="Copy Log" Margin="0,0,8,0"/>
                             <Button x:Name="BtnClearConsole" Style="{StaticResource FluentSecondaryBtn}" Content="Clear"/>
@@ -1481,9 +1803,9 @@ function Invoke-RepairAction {
                     </Grid>
                 </Border>
 
-                <Border Grid.Row="1" Background="#0D121B" BorderBrush="#243044" BorderThickness="1" CornerRadius="11" Padding="14">
+                <Border Grid.Row="1" Background="{Binding ConsoleBrush, Source={StaticResource Theme}}" BorderBrush="{Binding BorderBrush, Source={StaticResource Theme}}" BorderThickness="1" CornerRadius="11" Padding="14">
                     <TextBox x:Name="TxtConsoleOutput"
-                             Background="Transparent" Foreground="#CBD5E1"
+                             Background="Transparent" Foreground="{Binding TextSecondaryBrush, Source={StaticResource Theme}}"
                              BorderThickness="0" IsReadOnly="True"
                              FontFamily="Cascadia Mono, Consolas" FontSize="12.5"
                              TextWrapping="Wrap" VerticalScrollBarVisibility="Auto"
@@ -1493,18 +1815,18 @@ function Invoke-RepairAction {
         </Grid>
 
         <!-- FLUENT MODAL CONFIRMATION OVERLAY -->
-        <Grid x:Name="ModalOverlay" Grid.ColumnSpan="2" Background="#B306090F" Visibility="Collapsed">
-            <Border Background="#171F2E" BorderBrush="#2C3B52" BorderThickness="1" CornerRadius="14"
+        <Grid x:Name="ModalOverlay" Grid.ColumnSpan="2" Background="{Binding ModalBackdropBrush, Source={StaticResource Theme}}" Visibility="Collapsed">
+            <Border Background="{Binding CardBrush, Source={StaticResource Theme}}" BorderBrush="{Binding BorderBtnSecBrush, Source={StaticResource Theme}}" BorderThickness="1" CornerRadius="14"
                     Width="490" Padding="26,24" HorizontalAlignment="Center" VerticalAlignment="Center">
                 <StackPanel>
                     <StackPanel Orientation="Horizontal" Margin="0,0,0,12">
-                        <Border Background="#33250B" BorderBrush="#573E10" BorderThickness="1" CornerRadius="8" Width="34" Height="34" Margin="0,0,12,0">
-                            <Path Data="M1,21 H23 L12,2 L1,21 Z M13,18 H11 V16 H13 V18 Z M13,14 H11 V10 H13 V14 Z" Fill="#FBBF24" Stretch="Uniform" Width="17" Height="17"/>
+                        <Border Background="{Binding PillWarnBgBrush, Source={StaticResource Theme}}" BorderBrush="{Binding PillWarnBorderBrush, Source={StaticResource Theme}}" BorderThickness="1" CornerRadius="8" Width="34" Height="34" Margin="0,0,12,0">
+                            <Path Data="M1,21 H23 L12,2 L1,21 Z M13,18 H11 V16 H13 V18 Z M13,14 H11 V10 H13 V14 Z" Fill="{Binding PillWarnFgBrush, Source={StaticResource Theme}}" Stretch="Uniform" Width="17" Height="17"/>
                         </Border>
-                        <TextBlock x:Name="TxtModalTitle" Text="Confirm Action" FontSize="17" FontWeight="SemiBold" Foreground="#FFFFFF" VerticalAlignment="Center"/>
+                        <TextBlock x:Name="TxtModalTitle" Text="Confirm Action" FontSize="17" FontWeight="SemiBold" Foreground="{Binding TextPrimaryBrush, Source={StaticResource Theme}}" VerticalAlignment="Center"/>
                     </StackPanel>
 
-                    <TextBlock x:Name="TxtModalBody" Text="Are you sure?" FontSize="13" Foreground="#CBD5E1" TextWrapping="Wrap" LineHeight="20" Margin="0,0,0,22"/>
+                    <TextBlock x:Name="TxtModalBody" Text="Are you sure?" FontSize="13" Foreground="{Binding TextSecondaryBrush, Source={StaticResource Theme}}" TextWrapping="Wrap" LineHeight="20" Margin="0,0,0,22"/>
 
                     <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
                         <Button x:Name="BtnModalCancel" Style="{StaticResource FluentSecondaryBtn}" Content="Cancel" Width="96" Margin="0,0,10,0"/>
@@ -1515,26 +1837,22 @@ function Invoke-RepairAction {
         </Grid>
     </Grid>
 </Window>
-'@
+"@
 
 # =======================================================================
-# 8. INSTANTIATE WINDOW & RESOLVE CONTROLS
+# 8. INSTANTIATE WINDOW, RESOLVE CONTROLS & WIRE THEME MANAGER
 # =======================================================================
 $Reader = New-Object System.Xml.XmlNodeReader $FluentXaml
 $Window = [Windows.Markup.XamlReader]::Load($Reader)
-
-$Window.Add_SourceInitialized({
-    try {
-        $hwnd = (New-Object System.Windows.Interop.WindowInteropHelper($Window)).Handle
-        [FluentWinHelper]::ApplyDarkTitleBar($hwnd)
-    } catch { }
-})
+$Script:ThemeMgr = $Window.Resources['Theme']
+$Script:CurrentThemeMode = $Theme
 
 $UI = @{}
 $ControlNames = @(
     "TxtBrandTitle", "TxtPsBadge", "NavOverview", "NavEvents", "NavRepairs", "NavConsole",
     "TxtHostFooter", "TxtOsFooter", "TxtOsBuildFooter", "BtnRescanSide",
-    "TxtPageTitle", "TxtPageSubtitle", "StatusPillBorder", "TxtGlobalStatus", "BtnTopRunAll",
+    "TxtPageTitle", "TxtPageSubtitle", "RbThemeAuto", "RbThemeDark", "RbThemeLight",
+    "StatusPillBorder", "TxtGlobalStatus", "BtnTopRunAll",
     "ViewOverview", "ViewEvents", "ViewRepairs", "ViewConsole",
     "HeroBadge", "TxtHeroBadge", "TxtHeroSummary", "PbHealthScore", "TxtHealthScoreNum",
     "TxtKpiBitLocker", "TxtKpiBitLockerSub", "TxtKpiDefender", "TxtKpiDefenderSub",
@@ -1551,13 +1869,69 @@ foreach ($name in $ControlNames) {
     $UI[$name] = $Window.FindName($name)
 }
 
+function Apply-ActiveTheme {
+    $useDark = Resolve-UseDarkMode -Mode $Script:CurrentThemeMode
+    $Script:ThemeMgr.Configure($useDark)
+    $hwnd = (New-Object System.Windows.Interop.WindowInteropHelper($Window)).Handle
+    if ($hwnd -ne [IntPtr]::Zero) {
+        [SecurityAuditStudio.NativeMethods]::ApplyWindowChromeAttributes($hwnd, $useDark)
+    }
+}
+
+Apply-ActiveTheme
+
+$Window.Add_SourceInitialized({
+    Apply-ActiveTheme
+    if ($HiddenHost) {
+        [SecurityAuditStudio.NativeMethods]::HideConsoleIfOwned($true)
+    }
+})
+
+$prefHandler = [Microsoft.Win32.UserPreferenceChangedEventHandler]{
+    param($sender, $e)
+    if ($Script:CurrentThemeMode -eq 'Auto') {
+        $Window.Dispatcher.Invoke([Action]{
+            Apply-ActiveTheme
+        })
+    }
+}
+[Microsoft.Win32.SystemEvents]::add_UserPreferenceChanged($prefHandler)
+
+switch ($Theme) {
+    'Dark'  { $UI.RbThemeDark.IsChecked = $true }
+    'Light' { $UI.RbThemeLight.IsChecked = $true }
+    default { $UI.RbThemeAuto.IsChecked = $true }
+}
+
+$UI.RbThemeAuto.Add_Checked({
+    $Script:CurrentThemeMode = 'Auto'
+    Apply-ActiveTheme
+})
+$UI.RbThemeDark.Add_Checked({
+    $Script:CurrentThemeMode = 'Dark'
+    Apply-ActiveTheme
+})
+$UI.RbThemeLight.Add_Checked({
+    $Script:CurrentThemeMode = 'Light'
+    Apply-ActiveTheme
+})
+
 $UI.TxtPsBadge.Text    = "$($PSVersionTable.PSEdition) $($PSVersionTable.PSVersion.Major).$($PSVersionTable.PSVersion.Minor)"
 $UI.TxtHostFooter.Text = "Host: $env:COMPUTERNAME"
 
 # =======================================================================
-# 9. UI HELPER FUNCTIONS
+# 9. UI HELPER FUNCTIONS (BOUND TO ThemeManager FOR LIVE THEME UPDATES)
 # =======================================================================
-$Script:BrushConv = New-Object System.Windows.Media.BrushConverter
+function Set-ThemeBinding {
+    param(
+        [System.Windows.DependencyObject]$Target,
+        [System.Windows.DependencyProperty]$Property,
+        [string]$ThemeProperty
+    )
+    $binding = New-Object System.Windows.Data.Binding($ThemeProperty)
+    $binding.Source = $Script:ThemeMgr
+    [System.Windows.Data.BindingOperations]::SetBinding($Target, $Property, $binding) | Out-Null
+}
 
 function Set-PillAppearance {
     param(
@@ -1567,40 +1941,23 @@ function Set-PillAppearance {
         [string]$Tone
     )
     $TextBlock.Text = $Text
-    switch ($Tone) {
-        { $_ -in @("Ok", "Success", "Completed") } {
-            $Border.Background    = $Script:BrushConv.ConvertFromString("#0D2E26")
-            $Border.BorderBrush   = $Script:BrushConv.ConvertFromString("#154D3E")
-            $TextBlock.Foreground = $Script:BrushConv.ConvertFromString("#34D399")
-        }
-        { $_ -in @("Warn", "Warning") } {
-            $Border.Background    = $Script:BrushConv.ConvertFromString("#33250B")
-            $Border.BorderBrush   = $Script:BrushConv.ConvertFromString("#573E10")
-            $TextBlock.Foreground = $Script:BrushConv.ConvertFromString("#FBBF24")
-        }
-        { $_ -in @("Fail", "Failed") } {
-            $Border.Background    = $Script:BrushConv.ConvertFromString("#351419")
-            $Border.BorderBrush   = $Script:BrushConv.ConvertFromString("#5E2028")
-            $TextBlock.Foreground = $Script:BrushConv.ConvertFromString("#F87171")
-        }
-        { $_ -in @("Running", "Info") } {
-            $Border.Background    = $Script:BrushConv.ConvertFromString("#102A43")
-            $Border.BorderBrush   = $Script:BrushConv.ConvertFromString("#1E4976")
-            $TextBlock.Foreground = $Script:BrushConv.ConvertFromString("#38BDF8")
-        }
-        default {
-            $Border.Background    = $Script:BrushConv.ConvertFromString("#1A2233")
-            $Border.BorderBrush   = $Script:BrushConv.ConvertFromString("#2C3B52")
-            $TextBlock.Foreground = $Script:BrushConv.ConvertFromString("#94A3B8")
-        }
+    $prefix = switch ($Tone) {
+        { $_ -in @("Ok", "Success", "Completed") } { "PillOk" }
+        { $_ -in @("Warn", "Warning") }            { "PillWarn" }
+        { $_ -in @("Fail", "Failed") }             { "PillFail" }
+        { $_ -in @("Running", "Info") }            { "PillInfo" }
+        default                                    { "PillNeutral" }
     }
+    Set-ThemeBinding -Target $Border    -Property ([System.Windows.Controls.Border]::BackgroundProperty)     -ThemeProperty "${prefix}BgBrush"
+    Set-ThemeBinding -Target $Border    -Property ([System.Windows.Controls.Border]::BorderBrushProperty)    -ThemeProperty "${prefix}BorderBrush"
+    Set-ThemeBinding -Target $TextBlock -Property ([System.Windows.Controls.TextBlock]::ForegroundProperty)  -ThemeProperty "${prefix}FgBrush"
 }
 
 $Script:RepairCardUI = @{}
 foreach ($item in $Script:RepairCatalog) {
     $cardBorder = New-Object System.Windows.Controls.Border
-    $cardBorder.Background      = $Script:BrushConv.ConvertFromString("#171F2E")
-    $cardBorder.BorderBrush     = $Script:BrushConv.ConvertFromString("#243044")
+    Set-ThemeBinding -Target $cardBorder -Property ([System.Windows.Controls.Border]::BackgroundProperty)  -ThemeProperty "CardBrush"
+    Set-ThemeBinding -Target $cardBorder -Property ([System.Windows.Controls.Border]::BorderBrushProperty) -ThemeProperty "BorderBrush"
     $cardBorder.BorderThickness = New-Object System.Windows.Thickness(1)
     $cardBorder.CornerRadius    = New-Object System.Windows.CornerRadius(10)
     $cardBorder.Padding         = New-Object System.Windows.Thickness(18, 14, 18, 14)
@@ -1621,8 +1978,8 @@ foreach ($item in $Script:RepairCatalog) {
     $titleRow.Orientation = [System.Windows.Controls.Orientation]::Horizontal
 
     $numBadge = New-Object System.Windows.Controls.Border
-    $numBadge.Background      = $Script:BrushConv.ConvertFromString("#102A43")
-    $numBadge.BorderBrush     = $Script:BrushConv.ConvertFromString("#1E4976")
+    Set-ThemeBinding -Target $numBadge -Property ([System.Windows.Controls.Border]::BackgroundProperty)  -ThemeProperty "PillInfoBgBrush"
+    Set-ThemeBinding -Target $numBadge -Property ([System.Windows.Controls.Border]::BorderBrushProperty) -ThemeProperty "PillInfoBorderBrush"
     $numBadge.BorderThickness = New-Object System.Windows.Thickness(1)
     $numBadge.CornerRadius    = New-Object System.Windows.CornerRadius(6)
     $numBadge.Padding         = New-Object System.Windows.Thickness(7, 2, 7, 2)
@@ -1631,15 +1988,15 @@ foreach ($item in $Script:RepairCatalog) {
     $numTxt.Text       = ("{0:D2}" -f $item.Id)
     $numTxt.FontSize   = 11
     $numTxt.FontWeight = [System.Windows.FontWeights]::Bold
-    $numTxt.Foreground = $Script:BrushConv.ConvertFromString("#38BDF8")
+    Set-ThemeBinding -Target $numTxt -Property ([System.Windows.Controls.TextBlock]::ForegroundProperty) -ThemeProperty "PillInfoFgBrush"
     $numBadge.Child    = $numTxt
 
     $titleTxt = New-Object System.Windows.Controls.TextBlock
     $titleTxt.Text              = $item.Title
     $titleTxt.FontSize          = 14
     $titleTxt.FontWeight        = [System.Windows.FontWeights]::SemiBold
-    $titleTxt.Foreground        = $Script:BrushConv.ConvertFromString("#FFFFFF")
     $titleTxt.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
+    Set-ThemeBinding -Target $titleTxt -Property ([System.Windows.Controls.TextBlock]::ForegroundProperty) -ThemeProperty "TextPrimaryBrush"
 
     $catPill = New-Object System.Windows.Controls.Border
     $catPill.CornerRadius      = New-Object System.Windows.CornerRadius(10)
@@ -1660,14 +2017,14 @@ foreach ($item in $Script:RepairCatalog) {
     $descTxt = New-Object System.Windows.Controls.TextBlock
     $descTxt.Text         = $item.Description
     $descTxt.FontSize     = 12.2
-    $descTxt.Foreground   = $Script:BrushConv.ConvertFromString("#94A3B8")
     $descTxt.TextWrapping = [System.Windows.TextWrapping]::Wrap
     $descTxt.Margin       = New-Object System.Windows.Thickness(0, 6, 0, 4)
+    Set-ThemeBinding -Target $descTxt -Property ([System.Windows.Controls.TextBlock]::ForegroundProperty) -ThemeProperty "MutedBrush"
 
     $resultTxt = New-Object System.Windows.Controls.TextBlock
-    $resultTxt.Text       = "Ready — not executed yet"
-    $resultTxt.FontSize   = 11.5
-    $resultTxt.Foreground = $Script:BrushConv.ConvertFromString("#64748B")
+    $resultTxt.Text     = "Ready - not executed yet"
+    $resultTxt.FontSize = 11.5
+    Set-ThemeBinding -Target $resultTxt -Property ([System.Windows.Controls.TextBlock]::ForegroundProperty) -ThemeProperty "DimBrush"
 
     $leftStack.Children.Add($titleRow)  | Out-Null
     $leftStack.Children.Add($descTxt)   | Out-Null
@@ -1762,7 +2119,7 @@ function Switch-ActiveView {
         "Overview" {
             $UI.ViewOverview.Visibility = [System.Windows.Visibility]::Visible
             $UI.TxtPageTitle.Text       = "Security & System Health Overview"
-            $UI.TxtPageSubtitle.Text    = "Non-destructive Phase 1 audit — no repairs executed automatically."
+            $UI.TxtPageSubtitle.Text    = "Non-destructive Phase 1 audit - no repairs executed automatically."
         }
         "Events" {
             $UI.ViewEvents.Visibility = [System.Windows.Visibility]::Visible
@@ -1828,51 +2185,53 @@ function Update-AuditDashboard {
     # Dynamic OS Branding & Footer
     $brandVer = if ($data.OSShort -match 'Windows\s+(?:Server\s+\d+|\d+)') { $Matches[0] } else { "Windows" }
     $UI.TxtBrandTitle.Text = "$brandVer Security"
-    $Window.Title          = "$($data.OSShort) — Security Audit & System Repair Studio"
+    $Window.Title          = "$($data.OSShort) - Security Audit & System Repair Studio"
 
     $verPart = if ($data.OSDisplayVersion) { " $($data.OSDisplayVersion)" } else { "" }
     $UI.TxtOsFooter.Text      = "$($data.OSShort)$verPart"
-    $UI.TxtOsBuildFooter.Text = "Build $($data.OSBuildFull)  •  Up: $($data.Uptime)"
+    $UI.TxtOsBuildFooter.Text = "Build $($data.OSBuildFull) | Up: $($data.Uptime)"
 
     $UI.PbHealthScore.Value    = $data.HealthScore
     $UI.TxtHealthScoreNum.Text = "$($data.HealthScore)"
     switch ($data.HealthTone) {
         "Ok" {
-            $UI.PbHealthScore.Foreground     = $Script:BrushConv.ConvertFromString("#10B981")
-            $UI.TxtHealthScoreNum.Foreground = $Script:BrushConv.ConvertFromString("#34D399")
+            Set-ThemeBinding -Target $UI.PbHealthScore     -Property ([System.Windows.Controls.ProgressBar]::ForegroundProperty) -ThemeProperty "ToneOkBrush"
+            Set-ThemeBinding -Target $UI.TxtHealthScoreNum -Property ([System.Windows.Controls.TextBlock]::ForegroundProperty)   -ThemeProperty "ToneOkBrush"
             Set-PillAppearance -Border $UI.HeroBadge -TextBlock $UI.TxtHeroBadge -Text "HEALTHY" -Tone "Ok"
         }
         "Warn" {
-            $UI.PbHealthScore.Foreground     = $Script:BrushConv.ConvertFromString("#F59E0B")
-            $UI.TxtHealthScoreNum.Foreground = $Script:BrushConv.ConvertFromString("#FBBF24")
+            Set-ThemeBinding -Target $UI.PbHealthScore     -Property ([System.Windows.Controls.ProgressBar]::ForegroundProperty) -ThemeProperty "ToneWarnBrush"
+            Set-ThemeBinding -Target $UI.TxtHealthScoreNum -Property ([System.Windows.Controls.TextBlock]::ForegroundProperty)   -ThemeProperty "ToneWarnBrush"
             Set-PillAppearance -Border $UI.HeroBadge -TextBlock $UI.TxtHeroBadge -Text "ATTENTION" -Tone "Warn"
         }
         default {
-            $UI.PbHealthScore.Foreground     = $Script:BrushConv.ConvertFromString("#EF4444")
-            $UI.TxtHealthScoreNum.Foreground = $Script:BrushConv.ConvertFromString("#F87171")
+            Set-ThemeBinding -Target $UI.PbHealthScore     -Property ([System.Windows.Controls.ProgressBar]::ForegroundProperty) -ThemeProperty "ToneFailBrush"
+            Set-ThemeBinding -Target $UI.TxtHealthScoreNum -Property ([System.Windows.Controls.TextBlock]::ForegroundProperty)   -ThemeProperty "ToneFailBrush"
             Set-PillAppearance -Border $UI.HeroBadge -TextBlock $UI.TxtHeroBadge -Text "ACTION NEEDED" -Tone "Fail"
         }
     }
     $archPart = if ($data.OSArch) { ", $($data.OSArch)" } else { "" }
-    $UI.TxtHeroSummary.Text = "$($data.OSShort)$verPart (Build $($data.OSBuildFull)$archPart) on $($data.ComputerName)  •  Scanned $($data.ScanTimestamp). Read-only audit complete."
+    $UI.TxtHeroSummary.Text = "$($data.OSShort)$verPart (Build $($data.OSBuildFull)$archPart) on $($data.ComputerName) | Scanned $($data.ScanTimestamp). Read-only audit complete."
 
-    $UI.TxtKpiBitLocker.Text       = if ($data.BitLocker.Available) { "$($data.BitLocker.EncryptionPercentage)%" } else { "Unavailable" }
-    $UI.TxtKpiBitLocker.Foreground = $Script:BrushConv.ConvertFromString($(if ($data.BitLocker.Tone -eq 'Ok') { "#34D399" } else { "#FBBF24" }))
-    $UI.TxtKpiBitLockerSub.Text    = $data.BitLocker.Detail
+    $UI.TxtKpiBitLocker.Text = if ($data.BitLocker.Available) { "$($data.BitLocker.EncryptionPercentage)%" } else { "Unavailable" }
+    Set-ThemeBinding -Target $UI.TxtKpiBitLocker -Property ([System.Windows.Controls.TextBlock]::ForegroundProperty) -ThemeProperty $(if ($data.BitLocker.Tone -eq 'Ok') { "ToneOkBrush" } else { "ToneWarnBrush" })
+    $UI.TxtKpiBitLockerSub.Text = $data.BitLocker.Detail
 
-    $UI.TxtKpiDefender.Text       = $data.Defender.RTPLabel
-    $UI.TxtKpiDefender.Foreground = $Script:BrushConv.ConvertFromString($(if ($data.Defender.RTPTone -eq 'Ok') { "#34D399" } elseif ($data.Defender.RTPTone -eq 'Warn') { "#FBBF24" } else { "#F87171" }))
-    $UI.TxtKpiDefenderSub.Text    = "CFA: $($data.Defender.CFALabel) | Sig: $($data.Defender.SignatureAge)"
+    $UI.TxtKpiDefender.Text = $data.Defender.RTPLabel
+    $defToneKey = if ($data.Defender.RTPTone -eq 'Ok') { "ToneOkBrush" } elseif ($data.Defender.RTPTone -eq 'Warn') { "ToneWarnBrush" } else { "ToneFailBrush" }
+    Set-ThemeBinding -Target $UI.TxtKpiDefender -Property ([System.Windows.Controls.TextBlock]::ForegroundProperty) -ThemeProperty $defToneKey
+    $UI.TxtKpiDefenderSub.Text = "CFA: $($data.Defender.CFALabel) | Sig: $($data.Defender.SignatureAge)"
 
     $uCount = $data.UnquotedPaths.Count
-    $UI.TxtKpiUnquoted.Text       = "$uCount Flagged"
-    $UI.TxtKpiUnquoted.Foreground = $Script:BrushConv.ConvertFromString($(if ($uCount -eq 0) { "#34D399" } else { "#F87171" }))
-    $UI.TxtKpiUnquotedSub.Text    = if ($uCount -eq 0) { "No third-party LPE paths found" } else { "Review unquoted paths below" }
+    $UI.TxtKpiUnquoted.Text = "$uCount Flagged"
+    Set-ThemeBinding -Target $UI.TxtKpiUnquoted -Property ([System.Windows.Controls.TextBlock]::ForegroundProperty) -ThemeProperty $(if ($uCount -eq 0) { "ToneOkBrush" } else { "ToneFailBrush" })
+    $UI.TxtKpiUnquotedSub.Text = if ($uCount -eq 0) { "No third-party LPE paths found" } else { "Review unquoted paths below" }
 
     $ceCount = $data.CriticalCount + $data.ErrorCount
-    $UI.TxtKpiEvents.Text       = "$ceCount Issues"
-    $UI.TxtKpiEvents.Foreground = $Script:BrushConv.ConvertFromString($(if ($ceCount -eq 0) { "#34D399" } elseif ($ceCount -le 5) { "#FBBF24" } else { "#F87171" }))
-    $UI.TxtKpiEventsSub.Text    = "Crit: $($data.CriticalCount) | Err: $($data.ErrorCount) | Warn: $($data.WarningCount)"
+    $UI.TxtKpiEvents.Text = "$ceCount Issues"
+    $evtToneKey = if ($ceCount -eq 0) { "ToneOkBrush" } elseif ($ceCount -le 5) { "ToneWarnBrush" } else { "ToneFailBrush" }
+    Set-ThemeBinding -Target $UI.TxtKpiEvents -Property ([System.Windows.Controls.TextBlock]::ForegroundProperty) -ThemeProperty $evtToneKey
+    $UI.TxtKpiEventsSub.Text = "Crit: $($data.CriticalCount) | Err: $($data.ErrorCount) | Warn: $($data.WarningCount)"
 
     Set-PillAppearance -Border $UI.PillBitLocker -TextBlock $UI.TxtPillBitLocker -Text $data.BitLocker.VolumeStatus -Tone $data.BitLocker.Tone
     Set-PillAppearance -Border $UI.PillCFA       -TextBlock $UI.TxtPillCFA       -Text $data.Defender.CFALabel      -Tone $data.Defender.CFATone
@@ -1883,14 +2242,14 @@ function Update-AuditDashboard {
     $UI.PanelDrivesList.Children.Clear()
     if ($data.Drives.Count -eq 0) {
         $emptyD = New-Object System.Windows.Controls.TextBlock
-        $emptyD.Text       = "No physical disk data returned."
-        $emptyD.Foreground = $Script:BrushConv.ConvertFromString("#94A3B8")
+        $emptyD.Text = "No physical disk data returned."
+        Set-ThemeBinding -Target $emptyD -Property ([System.Windows.Controls.TextBlock]::ForegroundProperty) -ThemeProperty "MutedBrush"
         $UI.PanelDrivesList.Children.Add($emptyD) | Out-Null
     } else {
         foreach ($d in $data.Drives) {
             $rowBorder = New-Object System.Windows.Controls.Border
-            $rowBorder.Background      = $Script:BrushConv.ConvertFromString("#121824")
-            $rowBorder.BorderBrush     = $Script:BrushConv.ConvertFromString("#222E42")
+            Set-ThemeBinding -Target $rowBorder -Property ([System.Windows.Controls.Border]::BackgroundProperty)  -ThemeProperty "CardInnerBrush"
+            Set-ThemeBinding -Target $rowBorder -Property ([System.Windows.Controls.Border]::BorderBrushProperty) -ThemeProperty "BorderBrush"
             $rowBorder.BorderThickness = New-Object System.Windows.Thickness(1)
             $rowBorder.CornerRadius    = New-Object System.Windows.CornerRadius(8)
             $rowBorder.Padding         = New-Object System.Windows.Thickness(12, 9, 12, 9)
@@ -1902,11 +2261,11 @@ function Update-AuditDashboard {
             $mTxt.Text       = "$($d.Model)"
             $mTxt.FontSize   = 12.5
             $mTxt.FontWeight = [System.Windows.FontWeights]::SemiBold
-            $mTxt.Foreground = $Script:BrushConv.ConvertFromString("#F1F5F9")
+            Set-ThemeBinding -Target $mTxt -Property ([System.Windows.Controls.TextBlock]::ForegroundProperty) -ThemeProperty "TextBrush"
             $sTxt = New-Object System.Windows.Controls.TextBlock
-            $sTxt.Text       = "Disk #$($d.DeviceId)  •  $($d.MediaType) ($($d.BusType))  •  $($d.SizeGB)"
-            $sTxt.FontSize   = 11.5
-            $sTxt.Foreground = $Script:BrushConv.ConvertFromString("#94A3B8")
+            $sTxt.Text     = "Disk #$($d.DeviceId) | $($d.MediaType) ($($d.BusType)) | $($d.SizeGB)"
+            $sTxt.FontSize = 11.5
+            Set-ThemeBinding -Target $sTxt -Property ([System.Windows.Controls.TextBlock]::ForegroundProperty) -ThemeProperty "MutedBrush"
             $left.Children.Add($mTxt) | Out-Null
             $left.Children.Add($sTxt) | Out-Null
 
@@ -1933,40 +2292,40 @@ function Update-AuditDashboard {
     if ($uCount -eq 0) {
         Set-PillAppearance -Border $UI.PillUnquoted -TextBlock $UI.TxtPillUnquoted -Text "0 Flagged (Clean)" -Tone "Ok"
         $okBox = New-Object System.Windows.Controls.Border
-        $okBox.Background      = $Script:BrushConv.ConvertFromString("#0D2E26")
-        $okBox.BorderBrush     = $Script:BrushConv.ConvertFromString("#154D3E")
+        Set-ThemeBinding -Target $okBox -Property ([System.Windows.Controls.Border]::BackgroundProperty)  -ThemeProperty "PillOkBgBrush"
+        Set-ThemeBinding -Target $okBox -Property ([System.Windows.Controls.Border]::BorderBrushProperty) -ThemeProperty "PillOkBorderBrush"
         $okBox.BorderThickness = New-Object System.Windows.Thickness(1)
         $okBox.CornerRadius    = New-Object System.Windows.CornerRadius(8)
         $okBox.Padding         = New-Object System.Windows.Thickness(14, 10, 14, 10)
         $okTxt = New-Object System.Windows.Controls.TextBlock
-        $okTxt.Text       = "No vulnerable third-party unquoted service paths detected."
-        $okTxt.FontSize   = 12.5
-        $okTxt.Foreground = $Script:BrushConv.ConvertFromString("#34D399")
-        $okBox.Child      = $okTxt
+        $okTxt.Text     = "No vulnerable third-party unquoted service paths detected."
+        $okTxt.FontSize = 12.5
+        Set-ThemeBinding -Target $okTxt -Property ([System.Windows.Controls.TextBlock]::ForegroundProperty) -ThemeProperty "PillOkFgBrush"
+        $okBox.Child = $okTxt
         $UI.PanelUnquotedList.Children.Add($okBox) | Out-Null
     } else {
         Set-PillAppearance -Border $UI.PillUnquoted -TextBlock $UI.TxtPillUnquoted -Text "$uCount Vulnerable" -Tone "Fail"
         foreach ($u in $data.UnquotedPaths) {
             $uBox = New-Object System.Windows.Controls.Border
-            $uBox.Background      = $Script:BrushConv.ConvertFromString("#1E1418")
-            $uBox.BorderBrush     = $Script:BrushConv.ConvertFromString("#5E2028")
+            Set-ThemeBinding -Target $uBox -Property ([System.Windows.Controls.Border]::BackgroundProperty)  -ThemeProperty "PillFailBgBrush"
+            Set-ThemeBinding -Target $uBox -Property ([System.Windows.Controls.Border]::BorderBrushProperty) -ThemeProperty "PillFailBorderBrush"
             $uBox.BorderThickness = New-Object System.Windows.Thickness(1)
             $uBox.CornerRadius    = New-Object System.Windows.CornerRadius(8)
             $uBox.Padding         = New-Object System.Windows.Thickness(12, 9, 12, 9)
             $uBox.Margin          = New-Object System.Windows.Thickness(0, 0, 0, 8)
             $uStack = New-Object System.Windows.Controls.StackPanel
             $uHead = New-Object System.Windows.Controls.TextBlock
-            $uHead.Text       = "$($u.DisplayName) [$($u.Name)] — $($u.State) ($($u.StartMode))"
+            $uHead.Text       = "$($u.DisplayName) [$($u.Name)] - $($u.State) ($($u.StartMode))"
             $uHead.FontSize   = 12.5
             $uHead.FontWeight = [System.Windows.FontWeights]::SemiBold
-            $uHead.Foreground = $Script:BrushConv.ConvertFromString("#F87171")
+            Set-ThemeBinding -Target $uHead -Property ([System.Windows.Controls.TextBlock]::ForegroundProperty) -ThemeProperty "PillFailFgBrush"
             $uPath = New-Object System.Windows.Controls.TextBlock
             $uPath.Text         = $u.PathName
             $uPath.FontFamily   = New-Object System.Windows.Media.FontFamily("Cascadia Mono, Consolas")
             $uPath.FontSize     = 11.5
-            $uPath.Foreground   = $Script:BrushConv.ConvertFromString("#E2E8F0")
             $uPath.TextWrapping = [System.Windows.TextWrapping]::Wrap
             $uPath.Margin       = New-Object System.Windows.Thickness(0, 3, 0, 0)
+            Set-ThemeBinding -Target $uPath -Property ([System.Windows.Controls.TextBlock]::ForegroundProperty) -ThemeProperty "TextBrush"
             $uStack.Children.Add($uHead) | Out-Null
             $uStack.Children.Add($uPath) | Out-Null
             $uBox.Child = $uStack
@@ -1975,7 +2334,7 @@ function Update-AuditDashboard {
     }
 
     $winOldMsg = if ($data.Readiness.WindowsOldExists) {
-        "Detected (Created $($data.Readiness.WindowsOldCreated) — official cleanmgr removal available in Repair #9)"
+        "Detected (Created $($data.Readiness.WindowsOldCreated) - official cleanmgr removal available in Repair #9)"
     } else {
         "Not Present (Clean)"
     }
@@ -1984,7 +2343,7 @@ function Update-AuditDashboard {
 
     if ($Script:Sync.RepairStateMap[9].Status -eq "Pending") {
         $Script:RepairCardUI[9].ResultText.Text = if ($data.Readiness.WindowsOldExists) {
-            "C:\Windows.old detected (Created $($data.Readiness.WindowsOldCreated)) — ready for official cleanmgr cleanup"
+            "C:\Windows.old detected (Created $($data.Readiness.WindowsOldCreated)) - ready for official cleanmgr cleanup"
         } else {
             "C:\Windows.old not present on this system"
         }
@@ -2057,9 +2416,11 @@ $Script:PollTimer.Add_Tick({
             Set-PillAppearance -Border $card.StatusBorder -TextBlock $card.StatusText -Text $repEvt.Status -Tone $repEvt.Status
             $card.ResultText.Text = if ($repEvt.Time) { "$($repEvt.Message)  ($($repEvt.Time))" } else { $repEvt.Message }
             if ($repEvt.Status -in @("Completed", "Skipped", "Warning")) {
-                $card.ResultText.Foreground = $Script:BrushConv.ConvertFromString("#CBD5E1")
+                Set-ThemeBinding -Target $card.ResultText -Property ([System.Windows.Controls.TextBlock]::ForegroundProperty) -ThemeProperty "TextSecondaryBrush"
             } elseif ($repEvt.Status -eq "Failed") {
-                $card.ResultText.Foreground = $Script:BrushConv.ConvertFromString("#F87171")
+                Set-ThemeBinding -Target $card.ResultText -Property ([System.Windows.Controls.TextBlock]::ForegroundProperty) -ThemeProperty "ToneFailBrush"
+            } else {
+                Set-ThemeBinding -Target $card.ResultText -Property ([System.Windows.Controls.TextBlock]::ForegroundProperty) -ThemeProperty "AccentBrush"
             }
         }
 
@@ -2089,7 +2450,7 @@ $Script:PollTimer.Add_Tick({
         if ($Script:Sync.ScanComplete) {
             $Script:Sync.ScanComplete = $false
             Update-AuditDashboard
-            Set-UiBusyState -Busy $false -StatusText "Audit Complete — Ready" -Tone "Ok"
+            Set-UiBusyState -Busy $false -StatusText "Audit Complete - Ready" -Tone "Ok"
         } elseif ($Script:Sync.BatchComplete) {
             $Script:Sync.BatchComplete = $false
             Update-AuditDashboard
@@ -2097,7 +2458,7 @@ $Script:PollTimer.Add_Tick({
         } elseif ($Script:Sync.SingleComplete) {
             $Script:Sync.SingleComplete = $false
             Update-AuditDashboard
-            Set-UiBusyState -Busy $false -StatusText "Repair Complete — Ready" -Tone "Ok"
+            Set-UiBusyState -Busy $false -StatusText "Repair Complete - Ready" -Tone "Ok"
         } else {
             Set-UiBusyState -Busy $false -StatusText "Ready" -Tone "Ok"
         }
@@ -2158,7 +2519,7 @@ foreach ($kv in $Script:RepairCardUI.GetEnumerator()) {
 
 $RunAllHandler = {
     $winOldWarn = if ($Script:Sync.ScanResult -and $Script:Sync.ScanResult.Readiness.WindowsOldExists) {
-        "`n`n• C:\Windows.old is currently present and will be permanently removed via official cleanmgr.exe (disabling OS rollback)."
+        "`n`n- C:\Windows.old is currently present and will be permanently removed via official cleanmgr.exe (disabling OS rollback)."
     } else {
         ""
     }
@@ -2192,6 +2553,7 @@ $Window.Add_ContentRendered({
 })
 
 $Window.Add_Closed({
+    try { [Microsoft.Win32.SystemEvents]::remove_UserPreferenceChanged($prefHandler) } catch { }
     try { $Script:PollTimer.Stop() } catch { }
     if ($Script:ActivePowerShell) {
         try { $Script:ActivePowerShell.Stop(); $Script:ActivePowerShell.Dispose() } catch { }

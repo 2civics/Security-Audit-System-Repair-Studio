@@ -284,6 +284,11 @@ Your PowerShell Scripts folder is not yet in your `PATH` environment variable.
 
 ## Release Notes
 
+### What's New in v2.2.0
+- **Adaptive Auto / Dark / Light Theme Engine:** Added live Windows Light/Dark mode detection (`AppsUseLightTheme`) with real-time `UserPreferenceChanged` synchronization and native DWM dark/light title bar & rounded corner support.
+- **Theme Switcher in Header:** Added an **Auto | Dark | Light** segmented pill control in the top header bar, plus an optional `-Theme Auto|Dark|Light` startup parameter preserved across UAC elevation.
+- **PowerShell 5.1 BOM-Safe Encoding:** Converted all script strings and UI punctuation to pure 7-bit ASCII so PowerShell 5.1 and PowerShell 7.x parse the `.ps1` file cleanly whether saved with or without a UTF-8 BOM.
+
 ### What's New in v2.1.0
 - **Dynamic OS Detection:** Removed all hardcoded Windows 11 labels across the window title, navigation brand header, footer, and audit summaries. Now detects and displays your exact Windows edition, release version (`DisplayVersion` / `ReleaseId`), full `Build.UBR`, architecture, and uptime at runtime.
 - **Hidden Console Launch & Elevation:** Added `-WindowStyle Hidden` across both UAC elevation and STA relaunch, paired with Win32 `ShowWindow(SW_HIDE)` for owned consoles so the elevated host starts hidden without leaving a console window behind the UI.
