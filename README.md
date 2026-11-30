@@ -306,6 +306,8 @@ Your PowerShell Scripts folder is not yet in your `PATH` environment variable.
 
 ---
 
+---
+
 ## License
 
-Released under the [MIT License](https://opensource.org/licenses/MIT).
+Licensed under the [MIT License](LICENSE) — Copyright (c) 2026 Danny Wareham (`waresoft` / `2civics`).
