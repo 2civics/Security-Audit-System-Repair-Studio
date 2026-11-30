@@ -3,7 +3,7 @@
 [![PowerShell 5.1 & 7.x](https://img.shields.io/badge/PowerShell-5.1%20%7C%207.x-5391FE?style=flat-square&logo=powershell&logoColor=white)](https://github.com/2civics/Security-Audit-System-Repair-Studio)
 [![PowerShell Gallery](https://img.shields.io/powershellgallery/v/Invoke-Win11SecurityAuditAndRepair?style=flat-square&label=PSGallery&color=0078D4)](https://www.powershellgallery.com/packages/Invoke-Win11SecurityAuditAndRepair/)
 [![Zero Dependencies](https://img.shields.io/badge/Dependencies-None-10B981?style=flat-square)](#requirements)
-[![License: MIT](https://img.shields.io/badge/License-MIT-F59E0B?style=flat-square)](https://opensource.org/licenses/MIT)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
 A clean, modern Windows health check and PC repair tool with a **Windows Fluent Dark UI** and **zero external dependencies**. On launch, it elevates silently and runs **only non-destructive security, hardware, and stability scans**—nothing is modified until you choose to run all 12 repairs at once or trigger individual modules manually.
 
