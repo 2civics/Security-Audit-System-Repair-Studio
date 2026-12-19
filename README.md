@@ -101,7 +101,7 @@ Then run it:
 
 ## Installation (Windows Installer & Executable)
 
-Download the latest Windows installer (`*-Setup-*.exe`) from the **[Latest Release](https://github.com/2civics/PSGallery-Manager/releases/latest)** page.
+Download the latest Windows installer (`*-Setup-*.exe`) from the **[Latest Release](https://github.com/2civics/Security-Audit-System-Repair-Studio/releases/latest)** page.
 
 - **Native `.exe` launcher:** Installs a standard Windows executable with Start Menu (and optional Desktop) shortcuts—no manual script execution required.
 - **Automatic PowerShell 7.x setup:** Requires **PowerShell 7.x**. If it isn't installed on your PC, the installer will prompt to download and install it for you automatically (via `winget` or the official PowerShell GitHub release).
