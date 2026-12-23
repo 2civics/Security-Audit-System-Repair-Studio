@@ -293,7 +293,7 @@ Your PowerShell Scripts folder is not yet in your `PATH` environment variable.
 
 ## Release Notes
 
-### What's New in v2.2.1
+### What's New in v2.2.2
 
 - **Code signing:** Now signed with Microsoft Azure Artifact Signing (Authenticode).
 - **No functional changes:** Same code and behavior as the previous version—this patch bump is strictly to ship the signed release.
