@@ -293,6 +293,11 @@ Your PowerShell Scripts folder is not yet in your `PATH` environment variable.
 
 ## Release Notes
 
+### What's New in v2.2.1
+
+- **Code signing:** Now signed with Microsoft Azure Artifact Signing (Authenticode).
+- **No functional changes:** Same code and behavior as the previous version—this patch bump is strictly to ship the signed release.
+
 ### What's New in v2.2.0
 - **Adaptive Auto / Dark / Light Theme Engine:** Added live Windows Light/Dark mode detection (`AppsUseLightTheme`) with real-time `UserPreferenceChanged` synchronization and native DWM dark/light title bar & rounded corner support.
 - **Theme Switcher in Header:** Added an **Auto | Dark | Light** segmented pill control in the top header bar, plus an optional `-Theme Auto|Dark|Light` startup parameter preserved across UAC elevation.
